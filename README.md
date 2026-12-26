@@ -1,6 +1,6 @@
 # grill-by-jev
 
-在 Codex 和 Claude Code 里用访谈梳理需求。决策模型帮你跳过已回答或低风险的问题，指出相互矛盾的决定。你可以随时改答案，最后确认一份决策清单。每次访谈相互独立。
+在 Codex 和 Claude Code 里用 `grill-by-jev` 梳理需求。决策模型帮你跳过已回答或低风险的问题，指出相互矛盾的决定。你可以随时改答案，最后确认一份决策清单。每次 grill 独立进行。
 
 ## 安装
 
@@ -37,7 +37,7 @@ SKILL=.claude/skills/grill-by-jev
 node "$SKILL/scripts/setup.mjs" install --agent claude
 ```
 
-全局安装时在路径前加 `~/`。接入只更新相应的 Codex 指令或 Claude Code 钩子。每次访谈都读取本机当前的 Matt 技能，更新 Matt 后无需重新接入。
+全局安装时在路径前加 `~/`。接入只更新相应的 Codex 指令或 Claude Code 钩子。每次 grill 都读取本机当前的 Matt 技能，更新 Matt 后无需重新接入。
 
 ## 模型接入
 
@@ -52,11 +52,11 @@ node "$SKILL/scripts/setup.mjs" install --agent claude
 
 `服务商/模型` 走 Magpie，`服务商:模型` 直连。Magpie 已接管的副本可直接用 `jev` 或 `gemini`，无需复制密钥。已有 TypeSafe 环境配置时，`jev` 优先使用该配置。
 
-评分会向所选服务发送访谈原话、候选问题和决定。服务不可用时照常逐题询问。
+评分时会将你的原话、候选问题和决定发送给所选服务。服务不可用时照常逐题询问。
 
 ## 命令速查
 
-以下命令沿用上面的 `SKILL` 路径。日常访谈只需使用技能名。
+以下命令沿用上面的 `SKILL` 路径。日常使用只需调用 `grill-by-jev` 或已接入的 Matt 技能。
 
 | 操作 | 命令 |
 | --- | --- |
@@ -65,7 +65,7 @@ node "$SKILL/scripts/setup.mjs" install --agent claude
 | 查看模型选项 | `node "$SKILL/scripts/grill.ts" models` |
 | 测试模型 | `node "$SKILL/scripts/grill.ts" doctor --model google/gemini-decision-2` |
 
-手动操作访谈时，`grill.ts init` 从标准输入接收 `{"topic":"话题","brief":"原话"}`，可加 `--model`。后续命令带上返回的 `--session <编号>`。
+手动运行 grill 时，`grill.ts init` 从标准输入接收 `{"topic":"话题","brief":"原话"}`，可加 `--model`。后续命令带上返回的 `--session <编号>`。
 
 - `given` 记录已知条件，`add`、`revise`、`drop` 添加、修改、移除问题。
 - `next` 取下一轮，`answer` 记录回复，`status` 看进度，`export` 导出清单。

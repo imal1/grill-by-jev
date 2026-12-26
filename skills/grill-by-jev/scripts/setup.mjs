@@ -30,7 +30,7 @@ function codexInstructions(text, skill, remove, newFile = false) {
     marker,
     ...(newFile || text.slice(start, stop).includes(created) ? ["<!-- " + created + " -->"] : []),
     "仅在用户本次直接调用 grill-me 或 grill-with-docs（含技能选择器）时，先读 " +
-      JSON.stringify(join(skill, "SKILL.md")) + "，按 Matt 接入步骤核对来源，和原技能共同执行一次访谈。",
+      JSON.stringify(join(skill, "SKILL.md")) + "，按 Matt 接入步骤核对来源，和原技能共同完成一次 grill。",
     "提及命令、间接调用 grilling、其他入口均跳过。无法读取或校验失败时保留 Matt 原流程。",
     end,
   ].join("\n");
@@ -180,7 +180,7 @@ export async function main(manageLinks = false) {
   for (const plan of plans) {
     console.log(plan.agent, remove ? "移除接入" : "启用接入", plan.skill, "·", plan.path);
   }
-  if (!remove) console.log("启用后，访谈原话和决定将发送给选定的决策模型。安装时不发送访谈，也不保存密钥。");
+  if (!remove) console.log("grill 评分时会将你的原话、候选问题和决定发送给所选模型。安装时不发送这些内容，也不保存密钥。");
   if (values["dry-run"]) return;
   apply(plans, remove, manageLinks);
   console.log("完成。请在新会话中使用。");

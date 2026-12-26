@@ -1,19 +1,19 @@
 ---
 name: grill-by-jev
-description: 用户点名 grill-by-jev、要求 JEV 追问或希望减少访谈题量时，用 JEV、Gemini Decision 2 或其他决策模型筛选问题、检查矛盾并核对决定。也可由已接入的 Matt 访谈入口加载。
+description: 用户点名 grill-by-jev，或希望在 grill 中使用 JEV、减少提问时，用 JEV、Gemini Decision 2 或其他决策模型筛选问题、检查矛盾并核对决定。也可由已接入的 grill-me 或 grill-with-docs 加载。
 ---
 
 # grill-by-jev
 
-追问用户，直到双方对一个计划、决定或想法达成共识。
+在一次 grill 中逐轮提问，直到双方对一个计划、决定或想法达成共识。中文回复中保留 grill 和各技能的英文原名。
 
 所有脚本都在本技能的 `scripts/` 目录，使用 Node.js 22.18+ 直接执行，无需安装依赖。用实际加载的 `SKILL.md` 所在目录替换下文的 `<技能目录>`，保持用户项目为工作目录。
 
-只有用户明确要求管理 Matt 接入时才运行接入脚本。启用示例为 `node "<技能目录>/scripts/setup.mjs" install --agent codex`。检查用 `doctor`，取消用 `uninstall`，Claude Code 用 `--agent claude`。报告结果后结束。普通访谈不修改接入配置。
+只有用户明确要求管理 Matt 接入时才运行接入脚本。启用示例为 `node "<技能目录>/scripts/setup.mjs" install --agent codex`。检查用 `doctor`，取消用 `uninstall`，Claude Code 用 `--agent claude`。报告结果后结束。进行 grill 时不修改接入配置。
 
 ## Matt 接入
 
-只增强用户本次直接发起的 `grill-me`、`grill-with-docs` 或 `grill-by-jev`。其他技能内部调用 `grilling`（包括 wayfinder、triage）时遵循原流程。每次调用只进行一场访谈。
+只增强用户本次直接发起的 `grill-me`、`grill-with-docs` 或 `grill-by-jev`。其他技能内部调用 `grilling`（包括 wayfinder、triage）时遵循原流程。每次调用只进行一次 grill。
 
 若入口钩子已提供本次校验的源文件，直接用它们。否则开始前运行一次，传当前客户端和本次入口名（直接用本技能时传 `grill-by-jev`）。
 
@@ -22,7 +22,7 @@ node "<技能目录>/scripts/bridge.ts" <codex或claude> <入口名>
 ```
 
 - 宿主明确给出当前 Matt 入口的 `SKILL.md` 路径时，可加 `--selected "<入口绝对路径>"` 区分同名来源。只沿用本次校验结果，不在轮次之间切换来源。
-- `action=augment` 时使用 `files` 中本机当前的 `grilling`，带文档的入口同时使用 `domain-modeling`。优先用宿主的 Skill 工具加载原入口指定的技能，工具不可用时读取对应的 `path`。已加载的内容只用一次。沿用本机的事实查证、访谈措辞、文档和确认要求。
+- `action=augment` 时使用 `files` 中本机当前的 `grilling`，带文档的入口同时使用 `domain-modeling`。优先用宿主的 Skill 工具加载原入口指定的技能，工具不可用时读取对应的 `path`。已加载的内容只用一次。沿用本机 `grilling` 的提问方式，以及原技能对事实查证、文档和确认的要求。
 - `action=native` 或 Matt 入口无法校验时，结束本增强，按原 Matt 入口执行。不要重新调用入口自身。
 - `action=standalone` 或直接点名本技能且没有 Matt 时，采用下文的独立流程。无需下载 Matt。
 
@@ -51,7 +51,7 @@ node "<技能目录>/scripts/bridge.ts" <codex或claude> <入口名>
 node "<技能目录>/scripts/grill.ts" doctor
 ```
 
-`jev.ok` 为 `true` 就继续。自检失败时只提示一次，保留 Matt 访谈并照常提问，无需等待修复。没有 Matt 时按设计树分轮全量提问，每题附推荐答案，最后列出决定请用户确认。自检失败时不发送访谈内容，也不要自行改用另一个服务。所有模型都沿用 `jev.ok` 等兼容字段。
+`jev.ok` 为 `true` 就继续。自检失败时只提示一次，按 Matt 原流程继续 grill，无需等待修复。没有 Matt 时按设计树分轮全量提问，每题附推荐答案，最后列出决定请用户确认。自检失败时不发送本次 grill 的内容，也不要自行改用另一个服务。所有模型都沿用 `jev.ok` 等兼容字段。
 
 ### 1. 开一棵树
 
@@ -61,7 +61,7 @@ node "<技能目录>/scripts/grill.ts" init <<'JSON'
 JSON
 ```
 
-核对返回的 `decision` 与自检时一致。后续命令只使用本次编号，不再传 `--model`。保存返回的 `session`，下文 `GRILL add` 等命令代表 `node "<技能目录>/scripts/grill.ts" add --session "<本次 session>"`，每条命令都带本次编号。多轮对话沿用它，重新发起访谈总是从 `init` 开始。确认后自动清理，用户取消用 `GRILL cancel`。仅当用户主动要求保留文件时，用指定的 `--file <路径>` 代替临时会话参数，包括 `init`。
+核对返回的 `decision` 与自检时一致。后续命令只使用本次编号，不再传 `--model`。保存返回的 `session`，下文 `GRILL add` 等命令代表 `node "<技能目录>/scripts/grill.ts" add --session "<本次 session>"`，每条命令都带本次编号。同一次 grill 的多轮对话沿用该编号，每次新发起的 grill 都从 `init` 开始。确认后自动清理，用户取消用 `GRILL cancel`。仅当用户主动要求保留文件时，用指定的 `--file <路径>` 代替临时会话参数，包括 `init`。
 
 ### 2. 记下用户已经说过的话
 
@@ -188,7 +188,7 @@ JSON
 
 用户看了清单要改：用 `answer` 的 `overturn` 记录，再 `next`、`close` 一遍。
 
-`grill-with-docs` 按本机 `domain-modeling` 维护术语和 ADR，未确认的代定不得写成已定事实。`grill-me` 不落项目文档。把 `confirm` 返回的 `decisions_markdown` 留在本次对话中供用户后续调用 `to-spec`、`to-tickets` 等复用。确认访谈本身不授权发布或实施。
+`grill-with-docs` 按本机 `domain-modeling` 维护术语和 ADR，未确认的代定不得写成已定事实。`grill-me` 不落项目文档。把 `confirm` 返回的 `decisions_markdown` 留在本次对话中供用户后续调用 `to-spec`、`to-tickets` 等复用。确认决策清单不代表授权发布或实施。
 
 ## 其他命令
 
