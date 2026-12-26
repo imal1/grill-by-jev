@@ -1,10 +1,11 @@
 # Upstream
 
-`grill-me/` and `grilling/` are unmodified copies from
+`grill-me/` and `grilling/` are offline test fixtures from
 [mattpocock/skills](https://github.com/mattpocock/skills)
 (`skills/productivity/`), at commit `4ae2317ddb22b046e26455e4f9c9b3aaaf62212d`
-(2026-10-31). To update, re-copy the two folders from upstream and bump the
-commit above.
+(2026-10-31). Their contents are unchanged. The `.fixture` suffix keeps
+skill installers from registering a second copy. Runtime discovery never uses
+these files. Use `npm run test:upstream` in the skill directory to check a newer revision.
 
 They are distributed under the following license:
 

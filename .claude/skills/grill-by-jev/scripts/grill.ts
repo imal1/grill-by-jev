@@ -8,11 +8,16 @@
  * be adopted without bothering the user, and hands back what to ask. Only this
  * script writes the "auto" status, and only after a Jev result.
  *
- * Usage: node grill.ts <command> [--file .grill/tree.json] [--force] < payload.json
+ * Usage: node grill.ts init < payload.json, then <command> --session <returned id>.
+ * An explicit --file opts into a persistent tree instead.
  * Every command prints one JSON object on stdout. Errors go to stderr, exit 1.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -1094,23 +1099,59 @@ function load(file: string): Tree {
 
 function save(file: string, tree: Tree): void {
   mkdirSync(dirname(file), { recursive: true });
-  const temporary = `${file}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(tree, null, 2)}\n`);
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(tree, null, 2)}\n`, { mode: 0o600, flag: "wx" });
   renameSync(temporary, file);
+}
+
+function sessionFile(id: string): string {
+  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id)) {
+    throw new GrillError("Expected the session id returned by init.");
+  }
+  const folder = resolve(tmpdir(), `grill-by-jev-${id}`);
+  const file = resolve(folder, "tree.json");
+  if (lstatSync(folder, { throwIfNoEntry: false })?.isSymbolicLink() ||
+      lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new GrillError("Refusing a linked temporary session.");
+  }
+  return file;
+}
+
+function discardSession(file: string): void {
+  unlinkSync(file);
+  try {
+    rmdirSync(dirname(file));
+  } catch (error) {
+    // Keep unrelated files if the OS or another program put anything else here.
+    if ((error as NodeJS.ErrnoException).code !== "ENOTEMPTY") throw error;
+  }
 }
 
 async function main(argv: string[]): Promise<void> {
   const args = [...argv];
   const command = args.shift() ?? "";
-  let file = ".grill/tree.json";
+  let path: string | undefined;
+  let session: string | undefined;
   let force = false;
   while (args.length > 0) {
     const flag = args.shift();
-    if (flag === "--file") file = args.shift() ?? file;
-    else if (flag === "--force") force = true;
+    if (flag === "--file" || flag === "--session") {
+      const value = args.shift();
+      if (!value || value.startsWith("--") || path || session) {
+        throw new GrillError("Specify exactly one --session <id> or --file <path>.");
+      }
+      if (flag === "--file") path = value;
+      else session = value;
+    } else if (flag === "--force") force = true;
     else throw new GrillError(`Unknown argument: ${flag}`);
   }
-  file = resolve(file);
+  if (command === "init" && session) throw new GrillError("init creates a new session. Use status to inspect one.");
+  if (force && (command !== "init" || !path)) throw new GrillError("--force requires init --file <path>.");
+  if (command === "init" && !path) session = randomUUID();
+  if (command !== "doctor" && !path && !session) {
+    throw new GrillError("Use --session <id from init> or an explicit --file <path>. No session is selected by default.");
+  }
+  const file = session ? sessionFile(session) : resolve(path ?? ".");
 
   let out: Out;
   if (command === "doctor") {
@@ -1135,8 +1176,16 @@ async function main(argv: string[]): Promise<void> {
     if (existsSync(file) && !force) {
       throw new GrillError(`${file} already exists. Continue it with \`status\`, pick another --file, or pass --force.`);
     }
+    if (session) mkdirSync(dirname(file), { mode: 0o700 });
     save(file, newTree(topic, brief));
-    out = { created: file, next_step: "Map the design tree and hand every decision point to `add`, then run `next`." };
+    out = {
+      ...(session ? { session, args: ["--session", session] } : { created: file }),
+      next_step: "Use these session args or the same --file for every command. Map the tree with `add`, then run `next`.",
+    };
+  } else if (command === "cancel") {
+    if (!session) throw new GrillError("cancel only discards a temporary --session.");
+    discardSession(file);
+    out = { cancelled: true };
   } else if (command === "status" || command === "export") {
     const tree = load(file);
     out = command === "status" ? cmdStatus(tree) : { decisions_markdown: exportMarkdown(tree) };
@@ -1172,7 +1221,8 @@ async function main(argv: string[]): Promise<void> {
           `Unknown command "${command}". Commands: doctor, init, given, add, revise, drop, next, answer, close, confirm, status, export.`,
         );
     }
-    save(file, tree);
+    if (session && command === "confirm") discardSession(file);
+    else save(file, tree);
   }
   process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
 }

@@ -1,6 +1,6 @@
 {
   "name": "grill-by-jev",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Grilling interview whose design tree is kept by a script and triaged by the Jev decision model",
@@ -8,7 +8,8 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test scripts/grill.test.ts"
+    "test": "node --test scripts/*.test.ts ../../../tests/*.test.mjs",
+    "test:upstream": "node ../../../tests/upstream.mjs"
   },
   "dependencies": {
     "@brainwires/jevwire": "0.7.0"
