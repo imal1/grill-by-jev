@@ -9,6 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { checkMatt, configHome } from "./.claude/skills/grill-by-jev/scripts/matt.ts";
 import { discover } from "./.claude/skills/grill-by-jev/scripts/bridge.ts";
+import { selectDecision } from "./.claude/skills/grill-by-jev/scripts/decision.ts";
 
 const source = realpathSync(join(import.meta.dirname, ".claude/skills/grill-by-jev"));
 const marker = "<!-- grill-by-jev:begin -->";
@@ -139,9 +140,13 @@ async function main() {
   const ready = existsSync(join(lib, "dist/lib.js")) && existsSync(join(lib, "package.json")) &&
     JSON.parse(readFileSync(join(lib, "package.json"))).version === expected;
   if (operation === "doctor") {
+    const decision = selectDecision();
+    const keyInEnv = { typesafe: process.env.TYPESAFE_API_KEY, gemini: process.env.GEMINI_API_KEY,
+      openai: process.env.OPENAI_API_KEY, magpie: undefined }[decision.provider];
     for (const { agent, installed } of plans) {
       const context = await discover({ agent, cwd: process.cwd() });
-      console.log(JSON.stringify({ agent, installed, dependency: ready, keyInEnv: Boolean(process.env.TYPESAFE_API_KEY),
+      console.log(JSON.stringify({ agent, installed, dependency: ready, keyInEnv: Boolean(keyInEnv), decision,
+        jevSource: decision.provider === "magpie" ? "magpie" : "direct", jevModel: decision.model,
         entries: ["grill-me", "grill-with-docs"].map((entry) => checkMatt(entry, context)) }, null, 2));
     }
     return;
@@ -149,7 +154,7 @@ async function main() {
   for (const plan of plans) {
     console.log(plan.agent, remove ? "卸载" : "安装", plan.skill, "·", plan.path);
   }
-  if (!remove) console.log("启用后，访谈原话和决定将用于 JEV 评估。安装时不发送访谈，也不保存密钥。");
+  if (!remove) console.log("启用后，访谈原话和决定将发送给选定的决策模型。安装时不发送访谈，也不保存密钥。");
   if (values["dry-run"]) return;
   if (!ready && !remove) {
     const result = spawnSync("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline"],

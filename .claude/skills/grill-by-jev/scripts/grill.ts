@@ -4,9 +4,9 @@
  *
  * The interviewing LLM never decides on its own which questions to ask. It
  * hands decision points to this script; the script computes the frontier from
- * the dependencies, asks the Jev decision model which recommended answers can
+ * the dependencies, asks the selected decision model which recommended answers can
  * be adopted without bothering the user, and hands back what to ask. Only this
- * script writes the "auto" status, and only after a Jev result.
+ * script writes the "auto" status, and only after a model result.
  *
  * Usage: node grill.ts init < payload.json, then <command> --session <returned id>.
  * An explicit --file opts into a persistent tree instead.
@@ -20,6 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { modelInfo, realJudge, selectDecision, type Decision } from "./decision.ts";
 
 // ---------------------------------------------------------------- types
 
@@ -82,6 +83,7 @@ export interface Statement {
 
 export interface Tree {
   version: 1;
+  decision?: Decision;
   topic: string;
   phase: "grilling" | "awaiting_confirmation" | "confirmed";
   round: number;
@@ -198,8 +200,8 @@ export function triageVerdict(
   thresholds: Thresholds,
 ): { adopt: boolean; basis: Triage["basis"]; reason: string } {
   const values = [scores.implied, scores.low_stakes, scores.protected];
-  if (values.some((value) => typeof value !== "number" || Number.isNaN(value))) {
-    return { adopt: false, basis: null, reason: "Jev returned no usable score" };
+  if (values.some((value) => !Number.isFinite(value) || value < 0 || value > 1)) {
+    return { adopt: false, basis: null, reason: "The decision model returned no usable score" };
   }
   if (scores.protected > 1 - thresholds.auto) {
     return { adopt: false, basis: null, reason: "may touch money, a hard constraint or an irreversible step" };
@@ -210,7 +212,7 @@ export function triageVerdict(
   if (scores.low_stakes >= thresholds.auto) {
     return { adopt: true, basis: "low_stakes", reason: "low-risk and easy to change later" };
   }
-  return { adopt: false, basis: null, reason: "Jev is not confident enough to adopt the recommendation" };
+  return { adopt: false, basis: null, reason: "The decision model is not confident enough to adopt the recommendation" };
 }
 
 function settledForJev(tree: Tree): { question: string; decision: string; decided_by: string }[] {
@@ -417,7 +419,7 @@ function describeConflict(tree: Tree, conflict: Conflict): Record<string, unknow
       label: node?.label,
       title: node?.title,
       decision: node?.decision,
-      decided_by: node?.status === "user" ? "user" : "jev",
+      decided_by: node?.status === "user" ? "user" : node?.triage?.model ?? "jev",
     };
   };
   return { label: conflict.label, jev_p_contradiction: conflict.p, a: side(conflict.a), b: side(conflict.b) };
@@ -520,8 +522,8 @@ interface JevNote {
 }
 
 const FALLBACK_NOTICE =
-  "Jev could not be reached, so nothing was adopted or checked on the user's behalf. Tell the user in one " +
-  "line, and ask every question yourself; do not make these judgments in Jev's place.";
+  "The decision model is unavailable. Tell the user in one " +
+  "line, and ask every question yourself; do not make these judgments in the model's place.";
 
 function jevFailure(tree: Tree, op: string, error: unknown): JevNote {
   const message = error instanceof Error ? error.message : String(error);
@@ -685,7 +687,7 @@ export async function cmdNext(tree: Tree, getJudge: JudgeSource): Promise<Out> {
         node.label = `D${tree.counters.d}`;
         node.decision = node.recommendation;
         node.rev += 1;
-        note(node, "adopted by jev", `${triage.basis} (${triage.model})`);
+        note(node, "adopted by decision model", `${triage.basis} (${triage.model})`);
         adopted.push(node);
       } else {
         tree.counters.q += 1;
@@ -833,7 +835,7 @@ export async function cmdAnswer(
   const recorded: Out[] = [];
   const revisit = new Set<string>();
   for (const { node, decision, quote, overturned } of planned) {
-    const previous = node.status === "auto" ? "jev" : node.status === "user" ? "user" : undefined;
+    const previous = node.status === "auto" ? node.triage?.model ?? "jev" : node.status === "user" ? "user" : undefined;
     const changed = node.decision !== decision;
     node.status = "user";
     node.decision = decision;
@@ -914,7 +916,7 @@ export async function cmdClose(tree: Tree, getJudge: JudgeSource): Promise<Out> 
       vetoed_by: "conflict",
       conflicts: report.created.map((conflict) => describeConflict(tree, conflict)),
       jev,
-      next_step: "Jev found decisions that contradict each other. Run `next` and put the conflict to the user.",
+      next_step: "The decision model found decisions that contradict each other. Run `next` and put the conflict to the user.",
     };
   }
   if (unsupported.length > 0) {
@@ -923,7 +925,7 @@ export async function cmdClose(tree: Tree, getJudge: JudgeSource): Promise<Out> 
       for (const node of unsupported) {
         node.status = "asked";
         node.reconfirm = true;
-        note(node, "end vetoed by jev", `support ${node.support?.p}`);
+        note(node, "end vetoed by decision model", `support ${node.support?.p}`);
       }
       return {
         closed: false,
@@ -940,13 +942,13 @@ export async function cmdClose(tree: Tree, getJudge: JudgeSource): Promise<Out> 
         })),
         jev,
         next_step:
-          "Jev could not see the user's own words behind these decisions. Run `next`; they come back as " +
+          "The decision model could not see the user's own words behind these decisions. Run `next`; they come back as " +
           "questions marked `reconfirm`. Ask the user to confirm each one in a sentence.",
       };
     }
     for (const node of unsupported) {
       warnings.push(
-        `${node.label}: Jev still sees weak support (${node.support?.p}); the veto budget is spent, so the user decides.`,
+        `${node.label}: The decision model still sees weak support (${node.support?.p}); the veto budget is spent, so the user decides.`,
       );
     }
   }
@@ -983,6 +985,7 @@ export function cmdStatus(tree: Tree): Out {
     Object.values(tree.nodes).filter((node) => node.status === status).length;
   return {
     topic: tree.topic,
+    decision: tree.decision,
     phase: tree.phase,
     round: tree.round,
     counts: {
@@ -1022,7 +1025,7 @@ export function exportMarkdown(tree: Tree): string {
       const triage = node.triage;
       const score =
         triage?.basis === "implied" ? `你的话已隐含 ${triage.implied}` : `低风险易改 ${triage?.low_stakes}`;
-      source = `代定 · ${node.label} · JEV ${score}`;
+      source = `代定 · ${node.label} · ${triage?.model ?? "JEV"} ${score}`;
     }
     lines.push(`${index + 1}. **${node.title}**：${node.decision}（${source}）`);
   });
@@ -1047,38 +1050,6 @@ export function exportMarkdown(tree: Tree): string {
 }
 
 // ---------------------------------------------------------------- CLI
-
-const SKILL_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-
-async function realJudge(): Promise<Judge> {
-  let jevwire: typeof import("@brainwires/jevwire");
-  try {
-    jevwire = await import("@brainwires/jevwire");
-  } catch {
-    throw new Error(`jevwire is not installed. Run: npm install --prefix "${SKILL_DIR}"`);
-  }
-  const number = (name: string): number | undefined => {
-    const value = Number(process.env[name]);
-    return process.env[name] !== undefined && Number.isFinite(value) ? value : undefined;
-  };
-  const thresholds = jevwire.resolveThresholds(jevwire.DEFAULT_THRESHOLDS, {
-    auto: number("JEV_AUTO_THRESHOLD"),
-    review: number("JEV_REVIEW_THRESHOLD"),
-  });
-  const model = new jevwire.JevDecisionModel({
-    // In Claude's cloud sessions the key is attached by the network proxy, so
-    // any placeholder works; elsewhere TYPESAFE_API_KEY has to hold a real key.
-    apiKey: process.env.TYPESAFE_API_KEY || "proxy-injected",
-    model: process.env.GRILL_JEV_MODEL || "jev-latest",
-    ...(process.env.TYPESAFE_BASE_URL ? { baseUrl: process.env.TYPESAFE_BASE_URL } : {}),
-    timeoutMs: 20_000,
-    maxRetries: 1,
-  });
-  return {
-    thresholds,
-    evaluate: (request) => model.evaluate(request as never) as never,
-  };
-}
 
 function readPayload(): Record<string, unknown> {
   const text = process.stdin.isTTY ? "" : readFileSync(0, "utf8");
@@ -1133,9 +1104,16 @@ async function main(argv: string[]): Promise<void> {
   let path: string | undefined;
   let session: string | undefined;
   let force = false;
+  let model: string | undefined;
   while (args.length > 0) {
     const flag = args.shift();
-    if (flag === "--file" || flag === "--session") {
+    if (flag === "--model") {
+      const value = args.shift();
+      if (!value?.trim() || value.startsWith("--") || model || !["doctor", "init"].includes(command)) {
+        throw new GrillError("Use --model <name> once with doctor or init. A session keeps its selected model.");
+      }
+      model = value;
+    } else if (flag === "--file" || flag === "--session") {
       const value = args.shift();
       if (!value || value.startsWith("--") || path || session) {
         throw new GrillError("Specify exactly one --session <id> or --file <path>.");
@@ -1144,6 +1122,11 @@ async function main(argv: string[]): Promise<void> {
       else session = value;
     } else if (flag === "--force") force = true;
     else throw new GrillError(`Unknown argument: ${flag}`);
+  }
+  if (command === "models") {
+    if (path || session || force) throw new GrillError("models takes no arguments.");
+    console.log(JSON.stringify(modelInfo(), null, 2));
+    return;
   }
   if (command === "init" && session) throw new GrillError("init creates a new session. Use status to inspect one.");
   if (force && (command !== "init" || !path)) throw new GrillError("--force requires init --file <path>.");
@@ -1155,16 +1138,19 @@ async function main(argv: string[]): Promise<void> {
 
   let out: Out;
   if (command === "doctor") {
-    // One real round trip, so a missing dependency, key or network rule shows up before a session starts.
+    // Exercise structured state and criteria, which some providers reject even if a plain prompt works.
+    const decision = selectDecision(model);
+    const source = decision.provider === "magpie" ? "magpie" : "direct";
     try {
-      const judge = await realJudge();
+      const judge = await realJudge(decision);
       const result = await judge.evaluate({
-        state: "The sky is green.",
-        questions: { check: { type: "noul", instructions: "Does the text say the sky is green?" } },
+        state: { text: "The sky is green." },
+        questions: { check: { type: "noul", instructions: "Does the text say the sky is green?",
+          criteria: { true: { what: "The text describes a green sky." }, false: "The text does not say this." } } },
       });
-      out = { jev: { ok: true, model: result.model, latency_ms: result.latency_ms }, thresholds: judge.thresholds };
+      out = { decision, jev: { ok: true, source, model: result.model, latency_ms: result.latency_ms }, thresholds: judge.thresholds };
     } catch (error) {
-      out = { jev: { ok: false, error: error instanceof Error ? error.message : String(error) } };
+      out = { decision, jev: { ok: false, source, error: error instanceof Error ? error.message : String(error) } };
     }
   } else if (command === "init") {
     const payload = readPayload();
@@ -1176,9 +1162,11 @@ async function main(argv: string[]): Promise<void> {
     if (existsSync(file) && !force) {
       throw new GrillError(`${file} already exists. Continue it with \`status\`, pick another --file, or pass --force.`);
     }
+    const decision = selectDecision(model);
     if (session) mkdirSync(dirname(file), { mode: 0o700 });
-    save(file, newTree(topic, brief));
+    save(file, { ...newTree(topic, brief), decision });
     out = {
+      decision,
       ...(session ? { session, args: ["--session", session] } : { created: file }),
       next_step: "Use these session args or the same --file for every command. Map the tree with `add`, then run `next`.",
     };
@@ -1191,6 +1179,8 @@ async function main(argv: string[]): Promise<void> {
     out = command === "status" ? cmdStatus(tree) : { decisions_markdown: exportMarkdown(tree) };
   } else {
     const tree = load(file);
+    // Pre-0.3 trees have no selection. Pin it when they first need a judge.
+    const judge = () => realJudge(tree.decision ??= selectDecision());
     switch (command) {
       case "add":
         out = cmdAdd(tree, readPayload());
@@ -1205,20 +1195,20 @@ async function main(argv: string[]): Promise<void> {
         out = cmdDrop(tree, readPayload());
         break;
       case "next":
-        out = await cmdNext(tree, realJudge);
+        out = await cmdNext(tree, judge);
         break;
       case "answer":
-        out = await cmdAnswer(tree, readPayload(), realJudge);
+        out = await cmdAnswer(tree, readPayload(), judge);
         break;
       case "close":
-        out = await cmdClose(tree, realJudge);
+        out = await cmdClose(tree, judge);
         break;
       case "confirm":
         out = cmdConfirm(tree, readPayload());
         break;
       default:
         throw new GrillError(
-          `Unknown command "${command}". Commands: doctor, init, given, add, revise, drop, next, answer, close, confirm, status, export.`,
+          `Unknown command "${command}". Commands: models, doctor, init, given, add, revise, drop, next, answer, close, confirm, status, export.`,
         );
     }
     if (session && command === "confirm") discardSession(file);

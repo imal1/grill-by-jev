@@ -71,7 +71,7 @@ export function claudeHook(event: {
   if (!result.compatible) return {};
   return { hookSpecificOutput: {
     hookEventName: "UserPromptExpansion",
-    additionalContext: `本次直接调用 ${command}，已检查本机 Matt 技能。先读取 ${JSON.stringify(skillPath)}，按其中的 Matt 接入说明执行一次访谈。保留原入口的调用，只有 JEV 脚本决定本轮提问和代定。已核对的源文件：${JSON.stringify(result.files)}`,
+    additionalContext: `本次直接调用 ${command}，已检查本机 Matt 技能。先读取 ${JSON.stringify(skillPath)}，按其中的 Matt 接入说明执行一次访谈。保留原入口的调用，仅由 grill-by-jev 脚本决定本轮提问和代定。已核对的源文件：${JSON.stringify(result.files)}`,
   } };
 }
 

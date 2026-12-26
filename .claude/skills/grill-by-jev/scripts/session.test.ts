@@ -12,7 +12,7 @@ const brief = { topic: "账单导出", brief: "给账单列表加个 CSV 导出�
 function sandbox(t: TestContext) {
   const cwd = mkdtempSync(join(tmpdir(), "grill cli "));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const env = { TMPDIR: cwd, TMP: cwd, TEMP: cwd, TYPESAFE_API_KEY: "offline-test",
+  const env: NodeJS.ProcessEnv = { HOME: cwd, USERPROFILE: cwd, TMPDIR: cwd, TMP: cwd, TEMP: cwd, TYPESAFE_API_KEY: "offline-test",
     TYPESAFE_BASE_URL: "http://127.0.0.1:1" };
   function run(command: string, args: string[] = [], input: unknown = {}) {
     return new Promise<Record<string, any>>((done, reject) => {
@@ -79,6 +79,53 @@ test("session cleanup refuses linked trees and leaves unrelated files alone", as
   assert.equal(readFileSync(target, "utf8"), "untouched");
 });
 
+test("Magpie uses the current loopback gateway without a provider key and refuses redirects and remote addresses", async (t) => {
+  const { cwd, env, run } = sandbox(t);
+  delete env.TYPESAFE_API_KEY;
+  delete env.TYPESAFE_BASE_URL;
+  const root = join(cwd, ".config/magpie");
+  const gateway = join(root, "gateway.json");
+  mkdirSync(join(root, "library/skills"), { recursive: true });
+  symlinkSync(join(import.meta.dirname, ".."), join(root, "library/skills/grill-by-jev"), "dir");
+  const requests: string[] = [];
+  let redirect = false;
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    requests.push(req.url + " " + JSON.parse(raw).model);
+    if (redirect) return res.writeHead(307, { location: "/forwarded" }).end();
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ model: "jev-test", answers: { check: { type: "noul", noul: 0.99 } } }));
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => { server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const addr = "127.0.0.1:" + address.port;
+  for (const invalid of [undefined, "example.com:3425", addr + "@example.com", "127.0.0.1:65536"]) {
+    if (invalid) writeFileSync(gateway, JSON.stringify({ addr: invalid }));
+    const { jev } = await run("doctor");
+    assert.equal(jev.ok, false);
+    assert.match(jev.error, /Magpie/);
+  }
+  writeFileSync(gateway, JSON.stringify({ addr }));
+  env.NODE_USE_ENV_PROXY = "1";
+  env.HTTP_PROXY = "http://127.0.0.1:1";
+  const { jev } = await run("doctor");
+  assert.equal(jev.source, "magpie");
+  assert.equal(jev.ok, true);
+  assert.deepEqual(requests, ["/v1/systemone typesafe/jev-latest"]);
+  delete env.NODE_USE_ENV_PROXY;
+  delete env.HTTP_PROXY;
+  env.TYPESAFE_BASE_URL = "http://" + addr;
+  assert.equal((await run("doctor")).jev.source, "direct");
+  assert.equal(requests[1], "/v1/systemone jev-latest");
+  delete env.TYPESAFE_BASE_URL;
+  redirect = true;
+  assert.equal((await run("doctor")).jev.ok, false);
+  assert.ok(requests.every((req) => req.startsWith("/v1/systemone ")));
+});
+
 test("a full CLI interview uses the real jevwire adapter against loopback, confirms and removes only its own tree", async (t) => {
   const { env, run, cwd } = sandbox(t);
   const requests: string[] = [];
@@ -122,4 +169,132 @@ test("a full CLI interview uses the real jevwire adapter against loopback, confi
   assert.ok(!existsSync(join(cwd, "grill-by-jev-" + session)));
   assert.ok(!existsSync(join(cwd, ".grill")));
   assert.ok(requests.length >= 3 && requests.every((url) => url === "/v1/systemone"));
+});
+
+test("model selection is explicit, backwards compatible and fixed per interview", async (t) => {
+  const { cwd, env, run } = sandbox(t);
+  env.GRILL_JEV_MODEL = "jev-preview";
+  assert.deepEqual((await run("models")).default, { provider: "typesafe", model: "jev-preview" });
+  env.GRILL_DECISION_MODEL = "gemini-decision-2";
+  assert.deepEqual((await run("models")).default, { provider: "gemini", model: "gemini-decision-2" });
+  const file = join(cwd, "saved.json");
+  const { decision } = await run("init", ["--file", file, "--model", "group/deciders"], brief);
+  assert.deepEqual(decision, { provider: "magpie", model: "group/deciders" });
+  assert.deepEqual((await run("status", ["--file", file])).decision, decision);
+  const saved = readFileSync(file, "utf8");
+  assert.ok(!saved.includes("offline-test") && !saved.includes("127.0.0.1"));
+  await assert.rejects(run("next", ["--file", file, "--model", "jev"]), /session keeps/);
+  await assert.rejects(run("init", ["--model", "https://example.com"], brief), /模型/);
+  await assert.rejects(run("init", ["--model", "unknown"], brief), /模型/);
+  assert.match((await run("doctor")).jev.error, /GEMINI_API_KEY/);
+  assert.match((await run("doctor", ["--model", "openai:gpt-6-luna"])).jev.error, /OPENAI_API_KEY/);
+});
+
+test("parallel Gemini, OpenAI and Magpie interviews keep credentials, criteria and scores separate", async (t) => {
+  const { cwd, env, run } = sandbox(t);
+  const root = join(cwd, ".config/magpie");
+  mkdirSync(join(root, "library/skills"), { recursive: true });
+  symlinkSync(join(import.meta.dirname, ".."), join(root, "library/skills/grill-by-jev"), "dir");
+  const sent: Array<{ url: string; auth?: string; google?: string | string[]; body: any }> = [];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    sent.push({ url: req.url!, auth: req.headers.authorization, google: req.headers["x-goog-api-key"], body });
+    const openai = req.url === "/v1/decisions";
+    const score = (name: string) => name === "q0" ? 0.99 : 0.01;
+    const answers = openai
+      ? body.questions.map(({ name }: { name: string }) =>
+        ({ name, type: "predicate", probability: score(name) })).reverse()
+      : Object.fromEntries(Object.keys(body.questions).map((id) => [id, { type: "noul", noul: score(id) }]));
+    res.end(JSON.stringify({ answers, ...(openai ? { model: "served-openai" } : {}) }));
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => { server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const addr = "127.0.0.1:" + address.port;
+  writeFileSync(join(root, "gateway.json"), JSON.stringify({ addr }));
+  env.GEMINI_BASE_URL = "http://" + addr + "/v1beta/";
+  env.OPENAI_BASE_URL = "http://" + addr + "/v1";
+  env.GEMINI_API_KEY = "google-test";
+  env.OPENAI_API_KEY = "openai-test";
+  const selections = ["gemini:gemini-decision-2", "openai:gpt-6-luna", "gemini"];
+  const sessions = await Promise.all(selections.map((name) => run("init", ["--model", name], brief)));
+  const id = "long" + "a".repeat(90);
+  env.GRILL_DECISION_MODEL = "jev";
+  await Promise.all(sessions.map(async ({ args, decision, session }) => {
+    await run("add", args, { nodes: [
+      { id, title: "文件名", question: "用日期吗？", recommendation: "用日期", depends_on: [] },
+    ] });
+    const result = await run("next", args);
+    assert.equal(result.jev.ok, true, result.jev.error);
+    assert.equal(result.adopted[0].id, id);
+    assert.equal(result.adopted[0].jev.implied, 0.99);
+    const model = decision.provider === "openai" ? "served-openai" : decision.model;
+    assert.equal(result.adopted[0].jev.model, model);
+    assert.ok((await run("export", args)).decisions_markdown.includes(model));
+    assert.deepEqual((await run("status", args)).decision, decision);
+    const saved = readFileSync(join(cwd, "grill-by-jev-" + session, "tree.json"), "utf8");
+    assert.doesNotMatch(saved, /google-test|openai-test|offline-test|127\.0\.0\.1/);
+    await run("cancel", args);
+  }));
+  assert.equal(sent.length, 3);
+  const google = sent.find((r) => r.url === "/v1beta/decisions")!;
+  const openai = sent.find((r) => r.url === "/v1/decisions")!;
+  const local = sent.find((r) => r.url === "/v1/systemone")!;
+  assert.deepEqual([google.auth, google.google, google.body.model], [undefined, "google-test", "gemini-decision-2"]);
+  assert.deepEqual([openai.auth, openai.google, openai.body.model], ["Bearer openai-test", undefined, "gpt-6-luna"]);
+  assert.deepEqual([local.auth, local.google, local.body.model], ["Bearer proxy-injected", undefined, "google/gemini-decision-2"]);
+  assert.equal(JSON.parse(google.body.input).topic, brief.topic);
+  assert.equal(JSON.parse(openai.body.input).topic, brief.topic);
+  assert.equal(local.body.state.topic, brief.topic);
+  assert.equal(openai.body.questions[0].type, "predicate");
+  assert.equal(openai.body.questions[0].name, "q0");
+  for (const q of [google.body.questions.q0, local.body.questions.q0, openai.body.questions[0]]) {
+    assert.ok(q.instructions.includes("candidates." + id));
+    assert.match(q.instructions, /not_for/);
+    assert.equal(q.criteria, undefined);
+  }
+});
+
+test("refusals, malformed scores and HTTP errors leave every decision to the user", async (t) => {
+  const { env, run } = sandbox(t);
+  let body: unknown;
+  let status = 200;
+  const server = createServer((_req, res) => {
+    res.statusCode = status;
+    res.end(JSON.stringify(body));
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => { server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  env.GEMINI_BASE_URL = env.OPENAI_BASE_URL = env.TYPESAFE_BASE_URL = "http://127.0.0.1:" + address.port;
+  env.GEMINI_API_KEY = env.OPENAI_API_KEY = "private-test";
+  const cases = [
+    ["openai:gpt-6-luna", [{ type: "refusal", name: "q0" }]],
+    ["gemini", { q0: { type: "noul", noul: "0.98" } }],
+    ["gemini", { q0: { type: "noul", noul: -0.1 } }],
+    ["jev", { check: { type: "noul", noul: 1.2 } }],
+  ] as const;
+  for (const [model, answers] of cases) {
+    body = { answers };
+    assert.equal((await run("doctor", ["--model", model])).jev.ok, false);
+  }
+  const { args } = await run("init", ["--model", "openai:gpt-6-luna"], brief);
+  await run("add", args, { nodes: [
+    { id: "x", title: "文件名", question: "用日期吗？", recommendation: "用日期", depends_on: [] },
+  ] });
+  body = { answers: ["q0", "q0", "q2"].map((name) => ({ name, type: "predicate", probability: 0.99 })) };
+  const round = await run("next", args);
+  assert.equal(round.jev.ok, false);
+  assert.equal(round.ask.length, 1);
+  assert.deepEqual(round.adopted, []);
+  await run("cancel", args);
+  status = 401;
+  body = { error: "private-test" };
+  const report = await run("doctor", ["--model", "gemini"]);
+  assert.match(report.jev.error, /401/);
+  assert.ok(!JSON.stringify(report).includes("private-test"));
 });

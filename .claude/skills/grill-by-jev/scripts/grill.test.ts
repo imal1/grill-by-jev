@@ -71,6 +71,8 @@ test("triageVerdict adopts only on a confident, unprotected signal", () => {
   assert.equal(triageVerdict({ implied: 0.84, low_stakes: 0.84, protected: 0.05 }, thresholds).adopt, false);
   assert.equal(triageVerdict({ implied: 0.99, low_stakes: 0.99, protected: 0.2 }, thresholds).adopt, false);
   assert.equal(triageVerdict({ implied: Number.NaN, low_stakes: 0.99, protected: 0 }, thresholds).adopt, false);
+  assert.equal(triageVerdict({ implied: 1, low_stakes: 0, protected: -0.1 }, thresholds).adopt, false);
+  assert.equal(triageVerdict({ implied: 1.01, low_stakes: 0, protected: 0 }, thresholds).adopt, false);
 });
 
 test("quotes must appear word for word in the reply", () => {
@@ -272,7 +274,7 @@ test("confirm needs the user's own words and comes only after close", async () =
   assert.throws(() => cmdConfirm(tree, { reply: "确认", quote: "确认" }), /close/);
   await cmdNext(tree, using(fakeJudge({ a__implied: 0.9 })));
   const closed = await cmdClose(tree, using(fakeJudge()));
-  assert.match(closed.decisions_markdown as string, /代定 · D1 · JEV 你的话已隐含 0.9/);
+  assert.match(closed.decisions_markdown as string, /代定 · D1 · fake-jev 你的话已隐含 0.9/);
   assert.throws(() => cmdConfirm(tree, { reply: "确认", quote: "同意" }), GrillError);
   assert.equal(cmdConfirm(tree, { reply: "确认，开工吧", quote: "确认" }).confirmed, true);
   assert.equal(tree.phase, "confirmed");

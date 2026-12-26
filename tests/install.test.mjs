@@ -91,6 +91,26 @@ test("a conflicting installation, malformed settings or incomplete markers abort
   assert.equal(text(join(cx, "AGENTS.md")), "<!-- grill-by-jev:begin -->\nkeep");
 });
 
+test("doctor only inherits Magpie for its managed copy and respects explicit credentials", (t) => {
+  const { ok, cwd, env } = client(t);
+  const magpie = join(cwd, ".config/magpie");
+  const managed = join(magpie, "library/skills/grill-by-jev");
+  const doctor = () => JSON.parse(ok("doctor", "--agent", "claude"));
+  put(join(magpie, "gateway.json"), JSON.stringify({ addr: "127.0.0.1:3425" }));
+  put(join(managed, "SKILL.md"), "other install");
+  assert.equal(doctor().jevSource, "direct");
+  rmSync(managed, { recursive: true });
+  symlinkSync(source, managed, "dir");
+  const shared = doctor();
+  assert.equal(shared.jevSource, "magpie");
+  assert.equal(shared.jevModel, "typesafe/jev-latest");
+  assert.equal(shared.keyInEnv, false);
+  env.TYPESAFE_API_KEY = "test-secret";
+  const direct = doctor();
+  assert.equal(direct.jevSource, "direct");
+  assert.ok(!JSON.stringify(direct).includes(env.TYPESAFE_API_KEY));
+});
+
 test("installed Claude hook works in paths containing spaces and quotes and never echoes the user prompt", (t) => {
   const { ok, cc, cwd, env } = client(t);
   const paths = ["grill-me", "grilling"].map((name) => {

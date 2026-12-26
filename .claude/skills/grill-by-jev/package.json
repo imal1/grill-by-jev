@@ -1,9 +1,9 @@
 {
   "name": "grill-by-jev",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "Grilling interview whose design tree is kept by a script and triaged by the Jev decision model",
+  "description": "Matt interviews with decision scoring through Magpie, TypeSafe, Gemini or OpenAI",
   "engines": {
     "node": ">=22.18"
   },
