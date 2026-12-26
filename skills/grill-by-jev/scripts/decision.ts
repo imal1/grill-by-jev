@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Judge } from "./grill.ts";
 
 const skillDir = resolve(import.meta.dirname, "..");
@@ -133,47 +134,77 @@ function nativeJudge({ provider, model }: Decision): Judge["evaluate"] {
   };
 }
 
+// Skills installers copy the folder as-is. Keep the System One transport usable
+// without a package manager, including its 64k total and 32k per-question checks.
+function checkBudget(state: unknown, questions: Request["questions"]) {
+  const tokens = (value: unknown) => Math.ceil((typeof value === "string" ? value : JSON.stringify(value) ?? "").length / 3.5);
+  const shared = tokens(state);
+  let total = shared;
+  for (const q of Object.values(questions)) {
+    const { instructions, criteria } = q as { instructions: string; criteria?: unknown };
+    const cost = tokens(instructions) + tokens(criteria) + 8;
+    total += cost;
+    if (shared + cost > 32_000 || total > 64_000) throw new Error("决策请求超出 System One 的上下文限制。");
+  }
+}
+
+// Retry one transient failure within one shared deadline. Do not retry client
+// errors, follow redirects or include service response bodies in interview logs.
+async function systemOne(url: string, key: string, body: string, service: string) {
+  const signal = AbortSignal.timeout(20_000);
+  for (let attempt = 0; ; attempt++) {
+    let response: Response;
+    try {
+      response = await fetch(url, { method: "POST", signal, redirect: "error", body,
+        headers: { "content-type": "application/json", authorization: "Bearer " + key } });
+    } catch {
+      if (attempt || signal.aborted) throw new Error(service + " 决策服务连接失败。");
+      await delay(500, undefined, { signal });
+      continue;
+    }
+    if (response.ok) return response.json().catch(() => { throw new Error(service + " 未返回 JSON。"); });
+    await response.body?.cancel();
+    if (attempt || (response.status !== 429 && response.status < 500)) {
+      throw new Error(service + " 决策请求失败，HTTP " + response.status);
+    }
+    const retry = response.headers.get("retry-after");
+    const ms = retry && /^\d+$/.test(retry) ? Number(retry) * 1000 : 500;
+    await delay(Math.min(ms, 10_000), undefined, { signal });
+  }
+}
+
 export async function realJudge(choice: Decision): Promise<Judge> {
   const { provider, model } = validate(choice);
-  const local = provider === "magpie";
-  // This process only serves one invocation. Keep loopback traffic out of Node's environment proxy.
-  if (local) process.env.no_proxy = "127.0.0.1";
-  let jevwire: typeof import("@brainwires/jevwire");
-  try { jevwire = await import("@brainwires/jevwire"); }
-  catch { throw new Error(`jevwire is not installed. Run: npm install --prefix "${skillDir}"`); }
-  const number = (name: string): number | undefined => {
+  const threshold = (name: string, fallback: number) => {
     const value = Number(process.env[name]);
-    return process.env[name] !== undefined && Number.isFinite(value) ? value : undefined;
+    return Number.isFinite(value) ? value : fallback;
   };
-  const thresholds = jevwire.resolveThresholds(jevwire.DEFAULT_THRESHOLDS, {
-    auto: number("JEV_AUTO_THRESHOLD"), review: number("JEV_REVIEW_THRESHOLD"),
-  });
+  const thresholds = { auto: threshold("JEV_AUTO_THRESHOLD", 0.85), review: threshold("JEV_REVIEW_THRESHOLD", 0.6) };
   if (provider === "gemini" || provider === "openai") return { thresholds, evaluate: nativeJudge(choice) };
 
-  const client = new jevwire.JevDecisionModel({
-    apiKey: local ? "proxy-injected" : process.env.TYPESAFE_API_KEY || "proxy-injected",
-    model, baseUrl: local ? gateway() : process.env.TYPESAFE_BASE_URL,
-    fetch: (url, init) => fetch(url, { ...init, redirect: "error" }),
-    timeoutMs: 20_000, maxRetries: 1,
-  });
+  const local = provider === "magpie";
+  if (local) process.env.no_proxy = "127.0.0.1";
+  if (!local && !process.env.TYPESAFE_API_KEY && !process.env.TYPESAFE_BASE_URL) {
+    throw new Error("直连 JEV 需要 TYPESAFE_API_KEY。使用 Magpie 时请指定 typesafe/jev-latest。");
+  }
+  const base = local ? gateway() : process.env.TYPESAFE_BASE_URL || "https://api.typesafe.ai";
+  const key = local ? "proxy-injected" : process.env.TYPESAFE_API_KEY || "proxy-injected";
+  const url = base.replace(/\/+$/, "") + "/v1/systemone";
+  const portable = local && !/^(typesafe\/)?jev-/.test(model);
   return { thresholds, async evaluate(request) {
-    try {
-      const portable = local && !/^(typesafe\/)?jev-/.test(model);
-      const items = portable ? portableQuestions(request.questions) : undefined;
-      const questions = items ? Object.fromEntries(items.map(({ name, instructions }) =>
-        [name, { type: "noul", instructions }])) : request.questions;
-      const result = await client.evaluate({ state: request.state, questions } as never);
-      const answers = Object.entries(request.questions).map(([id], i) => {
-        const answer = result.answers[items?.[i]?.name ?? id];
-        checkScore(answer?.type === "noul" ? answer.noul : undefined);
-        return [id, answer];
-      });
-      return { ...result, answers: Object.fromEntries(answers) };
-    } catch (error) {
-      if (local && error instanceof jevwire.JevError && error.status) {
-        throw new Error("Magpie 决策请求失败，HTTP " + error.status + "。请检查网关是否已启用 " + model + "。");
-      }
-      throw error;
-    }
+    const started = Date.now();
+    const items = portable ? portableQuestions(request.questions) : undefined;
+    const questions = items ? Object.fromEntries(items.map(({ name, instructions }) =>
+      [name, { type: "noul", instructions }])) : request.questions;
+    checkBudget(request.state, questions);
+    const raw = await systemOne(url, key, JSON.stringify({ model, state: request.state, questions }),
+      local ? "Magpie" : "TypeSafe");
+    const answers = Object.keys(request.questions).map((id, i) => {
+      const answer = raw?.answers?.[items?.[i]?.name ?? id];
+      return [id, { type: "noul", noul: checkScore(answer?.type === "noul" ? answer.noul : undefined) }];
+    });
+    return { model: typeof raw.model === "string" && raw.model ? raw.model : model,
+      answers: Object.fromEntries(answers), latency_ms: Date.now() - started,
+      usage: { input_tokens: raw.usage?.input_tokens ?? 0, output_tokens: raw.usage?.output_tokens ?? 0 } };
   } };
 }

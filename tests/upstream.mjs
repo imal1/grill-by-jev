@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { checkMatt } from "../.claude/skills/grill-by-jev/scripts/matt.ts";
+import { checkMatt } from "../skills/grill-by-jev/scripts/matt.ts";
 
 const input = process.argv[2];
 const temporary = input ? undefined : mkdtempSync(join(tmpdir(), "grill-upstream-"));

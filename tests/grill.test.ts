@@ -17,7 +17,7 @@ import {
   triageVerdict,
   type Judge,
   type Tree,
-} from "./grill.ts";
+} from "../skills/grill-by-jev/scripts/grill.ts";
 
 const thresholds = { auto: 0.85, review: 0.6 };
 

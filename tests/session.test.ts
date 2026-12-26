@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-const cli = join(import.meta.dirname, "grill.ts");
+const skill = join(import.meta.dirname, "../skills/grill-by-jev");
 const brief = { topic: "账单导出", brief: "给账单列表加个 CSV 导出。" };
 
 function sandbox(t: TestContext) {
   const cwd = mkdtempSync(join(tmpdir(), "grill cli "));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const installed = join(cwd, ".agents/skills/grill-by-jev");
+  cpSync(skill, installed, { recursive: true });
+  const cli = join(installed, "scripts/grill.ts");
   const env: NodeJS.ProcessEnv = { HOME: cwd, USERPROFILE: cwd, TMPDIR: cwd, TMP: cwd, TEMP: cwd, TYPESAFE_API_KEY: "offline-test",
     TYPESAFE_BASE_URL: "http://127.0.0.1:1" };
   function run(command: string, args: string[] = [], input: unknown = {}) {
@@ -24,7 +27,7 @@ function sandbox(t: TestContext) {
       proc.stdin!.end(JSON.stringify(input));
     });
   }
-  return { cwd, env, run };
+  return { cwd, env, run, installed };
 }
 
 test("two invocations in the same project have no implicit current tree, even with a legacy .grill file", async (t) => {
@@ -80,13 +83,13 @@ test("session cleanup refuses linked trees and leaves unrelated files alone", as
 });
 
 test("Magpie uses the current loopback gateway without a provider key and refuses redirects and remote addresses", async (t) => {
-  const { cwd, env, run } = sandbox(t);
+  const { cwd, env, run, installed } = sandbox(t);
   delete env.TYPESAFE_API_KEY;
   delete env.TYPESAFE_BASE_URL;
   const root = join(cwd, ".config/magpie");
   const gateway = join(root, "gateway.json");
   mkdirSync(join(root, "library/skills"), { recursive: true });
-  symlinkSync(join(import.meta.dirname, ".."), join(root, "library/skills/grill-by-jev"), "dir");
+  symlinkSync(installed, join(root, "library/skills/grill-by-jev"), "dir");
   const requests: string[] = [];
   let redirect = false;
   const server = createServer(async (req, res) => {
@@ -126,7 +129,7 @@ test("Magpie uses the current loopback gateway without a provider key and refuse
   assert.ok(requests.every((req) => req.startsWith("/v1/systemone ")));
 });
 
-test("a full CLI interview uses the real jevwire adapter against loopback, confirms and removes only its own tree", async (t) => {
+test("a full CLI interview uses the System One endpoint against loopback, confirms and removes only its own tree", async (t) => {
   const { env, run, cwd } = sandbox(t);
   const requests: string[] = [];
   const server = createServer((req, res) => {
@@ -171,6 +174,48 @@ test("a full CLI interview uses the real jevwire adapter against loopback, confi
   assert.ok(requests.length >= 3 && requests.every((url) => url === "/v1/systemone"));
 });
 
+test("a standalone install explains missing JEV credentials and preserves retries, thresholds and input limits", async (t) => {
+  const { env, run } = sandbox(t);
+  delete env.TYPESAFE_API_KEY;
+  delete env.TYPESAFE_BASE_URL;
+  const missing = await run("doctor");
+  assert.equal(missing.jev.ok, false);
+  assert.match(missing.jev.error, /TYPESAFE_API_KEY.*typesafe\/jev-latest/);
+  let calls = 0;
+  const server = createServer((req, res) => {
+    req.resume();
+    if (++calls === 1) return res.writeHead(429, { "Retry-After": "0" }).end();
+    if (calls > 2) return res.writeHead(401).end("private-test");
+    res.end(JSON.stringify({ answers: { check: { type: "noul", noul: 0.99 } } }));
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => { server.close(); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  env.TYPESAFE_BASE_URL = "http://127.0.0.1:" + addr.port;
+  env.JEV_AUTO_THRESHOLD = "0.94";
+  env.JEV_REVIEW_THRESHOLD = "0.7";
+  const report = await run("doctor");
+  assert.equal(report.jev.ok, true);
+  assert.deepEqual(report.thresholds, { auto: 0.94, review: 0.7 });
+  assert.equal(calls, 2);
+  const denied = await run("doctor");
+  assert.match(denied.jev.error, /401/);
+  assert.ok(!JSON.stringify(denied).includes("private-test"));
+  assert.equal(calls, 3);
+
+  const { args } = await run("init", [], { ...brief, brief: "a".repeat(120_000) });
+  await run("add", args, { nodes: [
+    { id: "name", title: "文件名", question: "使用日期？", recommendation: "日期", depends_on: [] },
+  ] });
+  const round = await run("next", args);
+  assert.equal(round.jev.ok, false);
+  assert.match(round.jev.error, /上下文限制/);
+  assert.equal(round.ask.length, 1);
+  assert.equal(calls, 3);
+  await run("cancel", args);
+});
+
 test("model selection is explicit, backwards compatible and fixed per interview", async (t) => {
   const { cwd, env, run } = sandbox(t);
   env.GRILL_JEV_MODEL = "jev-preview";
@@ -191,10 +236,10 @@ test("model selection is explicit, backwards compatible and fixed per interview"
 });
 
 test("parallel Gemini, OpenAI and Magpie interviews keep credentials, criteria and scores separate", async (t) => {
-  const { cwd, env, run } = sandbox(t);
+  const { cwd, env, run, installed } = sandbox(t);
   const root = join(cwd, ".config/magpie");
   mkdirSync(join(root, "library/skills"), { recursive: true });
-  symlinkSync(join(import.meta.dirname, ".."), join(root, "library/skills/grill-by-jev"), "dir");
+  symlinkSync(installed, join(root, "library/skills/grill-by-jev"), "dir");
   const sent: Array<{ url: string; auth?: string; google?: string | string[]; body: any }> = [];
   const server = createServer(async (req, res) => {
     let raw = "";

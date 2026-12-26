@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 
 const root = resolve(import.meta.dirname, "..");
-const source = join(root, ".claude/skills/grill-by-jev");
+const source = join(root, "skills/grill-by-jev");
 const text = (path) => readFileSync(path, "utf8");
 function put(path, data) {
   mkdirSync(dirname(path), { recursive: true });
@@ -28,6 +28,84 @@ function client(t) {
   }
   return { cwd, env, ok, run, cc: env.CLAUDE_CONFIG_DIR, cx: env.CODEX_HOME };
 }
+
+test("a shared project install works without a checkout and setup never owns the agent links", (t) => {
+  const { cwd, env, cc, cx } = client(t);
+  const project = join(cwd, "my app");
+  const shared = join(project, ".agents/skills/grill-by-jev");
+  const claude = join(project, ".claude/skills/grill-by-jev");
+  const agents = join(project, "AGENTS.md");
+  const settings = join(project, ".claude/settings.local.json");
+  put(join(project, "package.json"), '{"type":"commonjs"}');
+  put(agents, "Project rules\n");
+  put(settings, '{"theme":"dark"}');
+  cpSync(source, shared, { recursive: true });
+  mkdirSync(dirname(claude), { recursive: true });
+  symlinkSync(shared, claude, "dir");
+  const run = (script, ...args) => {
+    const proc = spawnSync(process.execPath, [join(shared, "scripts", script), ...args],
+      { cwd: project, env, encoding: "utf8" });
+    assert.equal(proc.status, 0, proc.stderr);
+    return proc.stdout;
+  };
+  assert.equal(JSON.parse(run("grill.ts", "models")).default.model, "jev-latest");
+  assert.equal(text(agents), "Project rules\n");
+  run("setup.mjs", "install", "--agent", "all", "--dry-run");
+  assert.equal(text(agents), "Project rules\n");
+  run("setup.mjs", "install", "--agent", "all");
+  run("setup.mjs", "install", "--agent", "all");
+  assert.equal(text(agents).match(/grill-by-jev:begin/g).length, 1);
+  assert.ok(!text(agents).includes(cwd));
+  assert.equal(JSON.parse(text(settings)).hooks.UserPromptExpansion.length, 1);
+  env.PATH = cwd; // Exercise local discovery without starting the user's Codex.
+  assert.deepEqual(JSON.parse(run("setup.mjs", "doctor")).map(({ agent, installed }) => [agent, installed]),
+    [["codex", true], ["claude", true]]);
+  run("setup.mjs", "uninstall", "--agent", "all");
+  assert.equal(text(agents), "Project rules\n");
+  assert.deepEqual(JSON.parse(text(settings)), { theme: "dark" });
+  assert.equal(realpathSync(claude), shared);
+  assert.ok(!existsSync(cc) && !existsSync(cx));
+  assert.ok(!existsSync(join(shared, "node_modules")));
+});
+
+test("global skills installs work from the shared Codex folder and from standalone Claude copies", (t) => {
+  const { cwd, env, cc, cx } = client(t);
+  const shared = join(cwd, ".agents/skills/grill-by-jev");
+  const claude = join(cc, "skills/grill-by-jev");
+  for (const [skill, agent] of [[shared, "codex"], [claude, "claude"]]) {
+    cpSync(source, skill, { recursive: true });
+    const run = (operation) => {
+      const proc = spawnSync(process.execPath, [join(skill, "scripts/setup.mjs"), operation, "--agent", agent],
+        { cwd, env, encoding: "utf8" });
+      assert.equal(proc.status, 0, proc.stderr);
+      return proc.stdout;
+    };
+    run("install");
+    if (agent === "codex") {
+      assert.ok(text(join(cx, "AGENTS.md")).includes(shared));
+      assert.ok(!existsSync(join(cx, "skills/grill-by-jev")));
+    } else {
+      assert.equal(JSON.parse(run("doctor")).installed, true);
+    }
+    run("uninstall");
+    assert.ok(existsSync(join(skill, "SKILL.md")));
+    assert.ok(!existsSync(agent === "codex" ? join(cx, "AGENTS.md") : join(cc, "settings.json")));
+  }
+  assert.ok(!existsSync(join(cwd, "AGENTS.md")));
+});
+
+test("uninstall preserves empty pre-existing files and changes made after setup", (t) => {
+  const { ok, cc, cx } = client(t);
+  const agents = join(cx, "AGENTS.md");
+  const settings = join(cc, "settings.json");
+  put(agents, "");
+  ok("install", "--agent", "all");
+  ok("install", "--agent", "all");
+  put(settings, JSON.stringify({ ...JSON.parse(text(settings)), theme: "dark" }));
+  ok("uninstall", "--agent", "all");
+  assert.equal(text(agents), "");
+  assert.deepEqual(JSON.parse(text(settings)), { theme: "dark" });
+});
 
 test("preview and repeated install/uninstall preserve other user instructions, settings and hooks", (t) => {
   const { ok, cc, cx } = client(t);

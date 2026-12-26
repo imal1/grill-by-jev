@@ -19,6 +19,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { isatty } from "node:tty";
 import { fileURLToPath } from "node:url";
 import { modelInfo, realJudge, selectDecision, type Decision } from "./decision.ts";
 
@@ -100,7 +101,7 @@ export interface Thresholds {
   review: number;
 }
 
-/** The slice of jevwire's DecisionModel this script needs. Tests pass a fake. */
+/** Common decision scoring interface for every provider. */
 export interface Judge {
   thresholds: Thresholds;
   evaluate(request: { state: unknown; questions: Record<string, unknown> }): Promise<{
@@ -1052,7 +1053,8 @@ export function exportMarkdown(tree: Tree): string {
 // ---------------------------------------------------------------- CLI
 
 function readPayload(): Record<string, unknown> {
-  const text = process.stdin.isTTY ? "" : readFileSync(0, "utf8");
+  // Accessing process.stdin first can put the pipe in non-blocking mode mid-payload.
+  const text = isatty(0) ? "" : readFileSync(0, "utf8");
   if (text.trim() === "") return {};
   try {
     const parsed: unknown = JSON.parse(text);

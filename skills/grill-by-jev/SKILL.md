@@ -7,11 +7,15 @@ description: 用户点名 grill-by-jev、要求 JEV 追问或希望减少访谈�
 
 追问用户，直到双方对一个计划、决定或想法达成共识。
 
+所有脚本都在本技能的 `scripts/` 目录，使用 Node.js 22.18+ 直接执行，无需安装依赖。用实际加载的 `SKILL.md` 所在目录替换下文的 `<技能目录>`，保持用户项目为工作目录。
+
+只有用户明确要求管理 Matt 接入时才运行接入脚本。启用示例为 `node "<技能目录>/scripts/setup.mjs" install --agent codex`。检查用 `doctor`，取消用 `uninstall`，Claude Code 用 `--agent claude`。报告结果后结束。普通访谈不修改接入配置。
+
 ## Matt 接入
 
 只增强用户本次直接发起的 `grill-me`、`grill-with-docs` 或 `grill-by-jev`。其他技能内部调用 `grilling`（包括 wayfinder、triage）时遵循原流程。每次调用只进行一场访谈。
 
-以下路径相对于本文件所在目录。用项目作为工作目录。若入口钩子已提供本次校验的源文件，直接用它们。否则开始前运行一次，传当前客户端和本次入口名（直接用本技能时传 `grill-by-jev`）。
+若入口钩子已提供本次校验的源文件，直接用它们。否则开始前运行一次，传当前客户端和本次入口名（直接用本技能时传 `grill-by-jev`）。
 
 ```bash
 node "<技能目录>/scripts/bridge.ts" <codex或claude> <入口名>

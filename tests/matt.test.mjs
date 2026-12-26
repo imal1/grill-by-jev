@@ -3,11 +3,11 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
-import { checkMatt } from "../.claude/skills/grill-by-jev/scripts/matt.ts";
-import { claudeHook, withGrillByJev } from "../.claude/skills/grill-by-jev/scripts/bridge.ts";
+import { checkMatt } from "../skills/grill-by-jev/scripts/matt.ts";
+import { claudeHook, withGrillByJev } from "../skills/grill-by-jev/scripts/bridge.ts";
 
 const fixture = (name) => readFileSync(join(import.meta.dirname, "fixtures/matt", name, "SKILL.md.fixture"), "utf8");
-const mainSkill = resolve(import.meta.dirname, "../.claude/skills/grill-by-jev/SKILL.md");
+const mainSkill = resolve(import.meta.dirname, "../skills/grill-by-jev/SKILL.md");
 const body = {
   "grill-me": fixture("grill-me"),
   grilling: fixture("grilling"),
