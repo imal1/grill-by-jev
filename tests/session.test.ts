@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,12 +9,13 @@ import { test, type TestContext } from "node:test";
 const skill = join(import.meta.dirname, "../skills/grill-by-jev");
 const brief = { topic: "账单导出", brief: "给账单列表加个 CSV 导出。" };
 
-function sandbox(t: TestContext, useCopy = false) {
+function sandbox(t: TestContext) {
   const cwd = mkdtempSync(join(tmpdir(), "grill cli "));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const installed = join(cwd, ".agents/skills/grill-by-jev");
-  cpSync(skill, installed, { recursive: true });
-  const cli = join(useCopy ? installed : skill, "scripts/grill.ts");
+  mkdirSync(join(cwd, ".agents/skills"), { recursive: true });
+  symlinkSync(skill, installed, "dir");
+  const cli = join(installed, "scripts/grill.ts");
   const env: NodeJS.ProcessEnv = { HOME: cwd, USERPROFILE: cwd, TMPDIR: cwd, TMP: cwd, TEMP: cwd, TYPESAFE_API_KEY: "offline-test",
     TYPESAFE_BASE_URL: "http://127.0.0.1:1" };
   if (process.env.NODE_V8_COVERAGE) env.NODE_V8_COVERAGE = process.env.NODE_V8_COVERAGE;
@@ -25,7 +26,7 @@ function sandbox(t: TestContext, useCopy = false) {
           if (error) return reject(new Error(stderr || error.message));
           try { done(JSON.parse(stdout)); } catch (e) { reject(e); }
         });
-      proc.stdin!.end(JSON.stringify(input));
+      proc.stdin!.end(typeof input === "string" ? input : JSON.stringify(input));
     });
   }
   return { cwd, env, run, installed, cli };
@@ -86,10 +87,11 @@ test("session cleanup refuses linked trees and leaves unrelated files alone", as
 });
 
 test("Magpie uses the current loopback gateway without a provider key and refuses redirects and remote addresses", async (t) => {
-  const { cwd, env, run, installed } = sandbox(t, true);
+  const { cwd, env, run, installed } = sandbox(t);
   delete env.TYPESAFE_API_KEY;
   delete env.TYPESAFE_BASE_URL;
-  const root = join(cwd, ".config/magpie");
+  env.XDG_CONFIG_HOME = join(cwd, "custom-config");
+  const root = join(env.XDG_CONFIG_HOME, "magpie");
   const gateway = join(root, "gateway.json");
   mkdirSync(join(root, "library/skills"), { recursive: true });
   symlinkSync(installed, join(root, "library/skills/grill-by-jev"), "dir");
@@ -108,7 +110,8 @@ test("Magpie uses the current loopback gateway without a provider key and refuse
   const address = server.address();
   assert.ok(address && typeof address === "object");
   const addr = "127.0.0.1:" + address.port;
-  for (const invalid of [undefined, "example.com:3425", addr + "@example.com", "127.0.0.1:65536"]) {
+  assert.equal((await run("models")).jev.model, "typesafe/jev-latest");
+  for (const invalid of [undefined, 12, "example.com:3425", addr + "@example.com", "127.0.0.1:65536"]) {
     if (invalid) writeFileSync(gateway, JSON.stringify({ addr: invalid }));
     const { jev } = await run("doctor");
     assert.equal(jev.ok, false);
@@ -239,7 +242,7 @@ test("model selection is explicit, backwards compatible and fixed per interview"
 });
 
 test("parallel Gemini, OpenAI and Magpie interviews keep credentials, criteria and scores separate", async (t) => {
-  const { cwd, env, run, installed } = sandbox(t, true);
+  const { cwd, env, run, installed } = sandbox(t);
   const root = join(cwd, ".config/magpie");
   mkdirSync(join(root, "library/skills"), { recursive: true });
   symlinkSync(installed, join(root, "library/skills/grill-by-jev"), "dir");
@@ -406,4 +409,84 @@ test("#10 existing temporary sessions can be resumed with the original id", asyn
   assert.ok(existsSync(join(sessionDir(cwd, id), "tree.json")));
   assert.ok(!existsSync(old));
   await run("cancel", args);
+});
+
+test("CLI reports invalid flags and stdin without replacing the selected tree", async t => {
+  const { run, cwd } = sandbox(t);
+  const file = join(cwd, "saved.json");
+  const args = ["--file", file];
+  await run("init", args, brief);
+  const saved = readFileSync(file, "utf8");
+  for (const [command, flags, problem] of [
+    ["init", ["--force"], /--force requires/],
+    ["add", [...args, "--force"], /--force requires/],
+    ["models", args, /no arguments/],
+    ["status", ["--session"], /exactly one/],
+    ["doctor", ["--model", "--file"], /--model/],
+    ["init", ["--model", "jev", "--model", "gemini"], /--model/],
+    ["unknown", args, /Unknown command/],
+    ["add", ["--bad"], /Unknown argument/],
+  ] as const) await assert.rejects(run(command, [...flags]), problem);
+  for (const input of ["[1]", "null", "{bad"]) await assert.rejects(run("add", args, input), /JSON object/);
+  for (const input of ["", { topic: "empty", brief: " " }]) {
+    await assert.rejects(run("init", [...args, "--force"], input), /init expects/);
+  }
+  assert.equal(readFileSync(file, "utf8"), saved);
+  await run("init", [...args, "--force"], { ...brief, topic: "替换" });
+  assert.equal((await run("status", args)).topic, "替换");
+});
+
+test("CLI given, revise, drop and export keep user scope and remove obsolete questions", async t => {
+  const { run, env } = sandbox(t);
+  delete env.TYPESAFE_API_KEY;
+  delete env.TYPESAFE_BASE_URL;
+  env.HTTPS_PROXY = "http://127.0.0.1:1";
+  const { args } = await run("init", [], brief);
+  delete env.HTTPS_PROXY;
+  await run("given", args, { givens: [{ title: "格式", decision: "CSV", quote: "CSV" }] });
+  const item = { title: "日期", question: "按日？", recommendation: "按日" };
+  await run("add", args, { nodes: [{ ...item, id: "sort" }, { ...item, id: "layout" }] });
+  await run("revise", args, { id: "sort", title: "顺序", question: "如何排序？",
+    options: { a: "升序", b: "降序" }, recommendation: "b", preference: true, reason: "先看最新记录" });
+  await run("drop", args, { ids: ["layout"], reason: "纯文本不需要布局" });
+  const round = await run("next", args);
+  assert.equal(round.ask[0].recommendation, "降序");
+  assert.equal(round.jev.ok, false);
+  await run("answer", args, { reply: "Q1 a", answers: [{ id: "sort", option: "a", quote: "Q1 a" }] });
+  const md = (await run("export", args)).decisions_markdown;
+  assert.match(md, /升序/);
+  assert.match(md, /CSV/);
+  assert.match(md, /纯文本不需要布局/);
+  const result = await run("close", args);
+  assert.equal(result.confirmation.decisions_markdown, md);
+  await run("cancel", args);
+});
+
+test("#10 a linked legacy session is never migrated or deleted", async t => {
+  const { cwd, run } = sandbox(t);
+  const id = "4a243778-e99d-49ae-8670-d57a3166bf28";
+  const folder = join(cwd, "grill-by-jev-" + id);
+  mkdirSync(folder);
+  const target = join(cwd, "keep");
+  writeFileSync(target, "unrelated");
+  symlinkSync(target, join(folder, "tree.json"));
+  await assert.rejects(run("cancel", ["--session", id]), /linked/);
+  assert.equal(readFileSync(target, "utf8"), "unrelated");
+  assert.ok(!existsSync(sessionDir(cwd, id)));
+});
+
+test("#10 a pre-upgrade final list keeps its identity between status and confirm", async t => {
+  const { cwd, run } = sandbox(t);
+  const { newTree } = await import("../skills/grill-by-jev/scripts/grill.ts");
+  const id = "4a243778-e99d-49ae-8670-d57a3166bf28";
+  const dir = join(cwd, "grill-by-jev-" + id);
+  mkdirSync(dir);
+  const state = newTree("旧话题", "继续");
+  state.phase = "awaiting_confirmation";
+  writeFileSync(join(dir, "tree.json"), JSON.stringify(state));
+  const args = ["--session", id];
+  const reply = (await run("status", args)).confirmation.reply;
+  assert.equal((await run("status", args)).confirmation.reply, reply);
+  assert.equal((await run("confirm", args, { reply, quote: "确认" })).confirmed, true);
+  assert.ok(!existsSync(sessionDir(cwd, id)));
 });

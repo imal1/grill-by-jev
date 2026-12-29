@@ -4,6 +4,7 @@
   "extension": [".js", ".mjs", ".ts"],
   "reporter": ["text", "json-summary", "json", "lcovonly"],
   "check-coverage": true,
+  "per-file": true,
   "lines": 98,
   "statements": 98,
   "branches": 98,
