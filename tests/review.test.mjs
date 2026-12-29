@@ -737,3 +737,33 @@ test("#13 citing the list body instead of the approval is rejected", async () =>
   assert.throws(() => cmdConfirm(t, { reply, quote: "生成大纲" }), /approval/);
   assert.equal(cmdConfirm(t, { reply, quote: "确认全部共识" }).confirmed, true);
 });
+
+test("#6 an explicit exception and a recommendation for the remaining questions can share a reply", async () => {
+  for (const [separator, rest] of [["，", "其余按推荐"], ["\n", "其他按你的来"], ["；", "剩下的都按建议"]]) {
+    const tree = create(point("color"), point("hover"), point("font"));
+    const get = judge();
+    await cmdNext(tree, get);
+    const reply = "Q1 蓝色" + separator + rest;
+    const other = label => ({ label, quote: rest, accept: true });
+    const before = structuredClone(tree);
+    await assert.rejects(cmdAnswer(tree, { reply, answers: [other("Q1")] }, get));
+    assert.deepEqual(tree, before);
+    await cmdAnswer(tree, { reply, answers: [
+      { label: "Q1", quote: "Q1 蓝色", decision: "蓝色" }, other("Q2"), other("Q3"),
+    ] }, get);
+    assert.equal(tree.nodes.color.decision, "蓝色");
+    assert.equal(tree.nodes.hover.decision, tree.nodes.hover.recommendation);
+    assert.equal(tree.nodes.font.decision, tree.nodes.font.recommendation);
+    assert.equal(tree.nodes.hover.quote, rest);
+  }
+});
+
+test("#6 a cropped or negated remainder clause cannot move a numbered answer to an unrelated decision", async () => {
+  const tree = create(point("one"), point("two"));
+  const get = judge();
+  await cmdNext(tree, get);
+  for (const reply of ["Q1 我没说其余按推荐", "Q1 我不同意，别说其余按推荐", "Q1 其余按推荐吗？"]) {
+    await assert.rejects(cmdAnswer(tree, { reply, answers: [{ label: "Q2", quote: "其余按推荐", accept: true }] }, get));
+  }
+  assert.equal(tree.nodes.two.status, "asked");
+});

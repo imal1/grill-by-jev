@@ -869,19 +869,32 @@ interface AnswerItem {
 const placeholder = /^(?:.*[:：]\s*|[QDG]\d+\s*)?(?:[-—–…]+|暂不决定|暂不回答|跳过|skip)$/i;
 const approval = /^(?:我?确认(?:全部共识|以上决定|无误|按推荐|全部)?|全部确认|同意|通过|是|ok|yes|confirm(?:ed)?|i confirm|approved)(?:[，,]\s*开工吧)?[。.!！]?$/i;
 const labelPrefix = /^(?:[QDG]?\d+\s*[,，、和]\s*)*[QDG]?\d+/i;
+const remainingApproval = /^(?:其余|其他|其它|剩下)的?(?:问题|项|题)?(?:都|一律|全部)?按[你您]?的?(?:推荐|建议|来)[。.!！]?$/;
 
 // Check the surrounding reply as well as the excerpt. Quoting only the words after
 // a mismatching Q number must not silently move an answer to a different node.
-function checkAttribution(tree: Tree, node: TreeNode, reply: string, quote: string) {
+function checkAttribution(tree: Tree, node: TreeNode, reply: string, quote: string, accept = false) {
   // A single line can contain several answers ("1是 2是"). Keep the closest
   // marker, including a number just before the quoted words.
   const text = squash(reply);
-  const markers = [...text.matchAll(/(?:^|[\s，,。;；])((?:[QDG]?\d+\s*[,，、和]\s*)*[QDG]?\d+)/gi)];
-  for (let i = text.indexOf(quote); i !== -1; i = text.indexOf(quote, i + quote.length)) {
-    const head = markers.findLast(m => m.index <= i)?.[1];
-    if (!head) continue;
-    const numbers = head.toUpperCase().split(/\s*[,，、和]\s*/);
+  const markers = [...text.matchAll(/(?:^|[\s，,。;；])((?:[QDG]?\d+\s*[,，、和]\s*)*[QDG]?\d+)/gi)].map(m => {
+    const numbers = m[1]!.toUpperCase().split(/\s*[,，、和]\s*/);
     const labels = numbers.map(s => /^\d/.test(s) ? "Q" + s : s);
+    return { index: m.index, numbers, labels };
+  });
+  // "Q1 蓝色，其余按推荐" is an explicit exception followed by a separate
+  // instruction. Never apply the latter to an exception or a pending review.
+  if (remainingApproval.test(quote)) {
+    const standalone = reply.split(/[\r\n，,。;；]/).some(part => squash(part) === quote.replace(/。$/, ""));
+    if (!accept || node.reconfirm || !standalone || markers.some(m => m.labels.includes(node.label!))) {
+      throw new GrillError("Only unmentioned questions can accept a recommendation for the remaining items.");
+    }
+    return;
+  }
+  for (let i = text.indexOf(quote); i !== -1; i = text.indexOf(quote, i + quote.length)) {
+    const head = markers.findLast(m => m.index <= i);
+    if (!head) continue;
+    const { numbers, labels } = head;
     if (labels.includes(node.label!)) continue;
     const mismatch = labels.find((l, j) => l === numbers[j] || Object.values(tree.nodes).some(n => n.label === l));
     if (mismatch) throw new GrillError(node.label + ": the quote answers " + mismatch + ", not " + node.label + ".");
@@ -958,7 +971,7 @@ export async function cmdAnswer(
       throw new GrillError(`${ref} was not asked this round (status: ${node.status}). To change a settled one, use overturn.`);
     }
     const quote = quoteOf(item, ref);
-    if (!batch) checkAttribution(tree, node, reply, quote);
+    if (!batch) checkAttribution(tree, node, reply, quote, item.accept);
     const decision = decisionOf(item, node, ref, quote);
     if (!batch && node.reconfirm && decision === node.decision) {
       const line = reply.split(/\r?\n/).find(s => squash(s) === quote) ?? reply.trim();
