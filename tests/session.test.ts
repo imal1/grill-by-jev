@@ -9,14 +9,15 @@ import { test, type TestContext } from "node:test";
 const skill = join(import.meta.dirname, "../skills/grill-by-jev");
 const brief = { topic: "账单导出", brief: "给账单列表加个 CSV 导出。" };
 
-function sandbox(t: TestContext) {
+function sandbox(t: TestContext, useCopy = false) {
   const cwd = mkdtempSync(join(tmpdir(), "grill cli "));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const installed = join(cwd, ".agents/skills/grill-by-jev");
   cpSync(skill, installed, { recursive: true });
-  const cli = join(installed, "scripts/grill.ts");
+  const cli = join(useCopy ? installed : skill, "scripts/grill.ts");
   const env: NodeJS.ProcessEnv = { HOME: cwd, USERPROFILE: cwd, TMPDIR: cwd, TMP: cwd, TEMP: cwd, TYPESAFE_API_KEY: "offline-test",
     TYPESAFE_BASE_URL: "http://127.0.0.1:1" };
+  if (process.env.NODE_V8_COVERAGE) env.NODE_V8_COVERAGE = process.env.NODE_V8_COVERAGE;
   function run(command: string, args: string[] = [], input: unknown = {}) {
     return new Promise<Record<string, any>>((done, reject) => {
       const proc = execFile(process.execPath, [cli, command, ...args], { cwd, env, timeout: 10000 },
@@ -27,8 +28,10 @@ function sandbox(t: TestContext) {
       proc.stdin!.end(JSON.stringify(input));
     });
   }
-  return { cwd, env, run, installed };
+  return { cwd, env, run, installed, cli };
 }
+
+const sessionDir = (home: string, id: string) => join(home, ".local/state/grill-by-jev/sessions", id);
 
 test("two invocations in the same project have no implicit current tree, even with a legacy .grill file", async (t) => {
   const { cwd, run } = sandbox(t);
@@ -41,7 +44,7 @@ test("two invocations in the same project have no implicit current tree, even wi
   assert.equal((await run("status", first.args)).topic, brief.topic);
   assert.equal((await run("status", second.args)).topic, "other");
   if (process.platform !== "win32") {
-    const path = join(cwd, "grill-by-jev-" + first.session);
+    const path = sessionDir(cwd, first.session);
     assert.equal(statSync(path).mode & 0o777, 0o700);
     assert.equal(statSync(join(path, "tree.json")).mode & 0o777, 0o600);
   }
@@ -71,7 +74,7 @@ test("explicit files stay resumable after confirmation and cannot be cancelled a
 test("session cleanup refuses linked trees and leaves unrelated files alone", async (t) => {
   const { run, cwd } = sandbox(t);
   const { args, session } = await run("init", [], brief);
-  const dir = join(cwd, "grill-by-jev-" + session);
+  const dir = sessionDir(cwd, session);
   writeFileSync(join(dir, "keep"), "unrelated");
   await run("cancel", args);
   assert.equal(readFileSync(join(dir, "keep"), "utf8"), "unrelated");
@@ -83,7 +86,7 @@ test("session cleanup refuses linked trees and leaves unrelated files alone", as
 });
 
 test("Magpie uses the current loopback gateway without a provider key and refuses redirects and remote addresses", async (t) => {
-  const { cwd, env, run, installed } = sandbox(t);
+  const { cwd, env, run, installed } = sandbox(t, true);
   delete env.TYPESAFE_API_KEY;
   delete env.TYPESAFE_BASE_URL;
   const root = join(cwd, ".config/magpie");
@@ -169,7 +172,7 @@ test("a full CLI interview uses the System One endpoint against loopback, confir
   assert.equal(ok.confirmed, true);
   assert.match(ok.decisions_markdown, /全部筛选结果/);
   assert.match(ok.decisions_markdown, /改成时间/);
-  assert.ok(!existsSync(join(cwd, "grill-by-jev-" + session)));
+  assert.ok(!existsSync(sessionDir(cwd, session)));
   assert.ok(!existsSync(join(cwd, ".grill")));
   assert.ok(requests.length >= 3 && requests.every((url) => url === "/v1/systemone"));
 });
@@ -236,7 +239,7 @@ test("model selection is explicit, backwards compatible and fixed per interview"
 });
 
 test("parallel Gemini, OpenAI and Magpie interviews keep credentials, criteria and scores separate", async (t) => {
-  const { cwd, env, run, installed } = sandbox(t);
+  const { cwd, env, run, installed } = sandbox(t, true);
   const root = join(cwd, ".config/magpie");
   mkdirSync(join(root, "library/skills"), { recursive: true });
   symlinkSync(installed, join(root, "library/skills/grill-by-jev"), "dir");
@@ -280,7 +283,7 @@ test("parallel Gemini, OpenAI and Magpie interviews keep credentials, criteria a
     assert.equal(result.adopted[0].jev.model, model);
     assert.ok((await run("export", args)).decisions_markdown.includes(model));
     assert.deepEqual((await run("status", args)).decision, decision);
-    const saved = readFileSync(join(cwd, "grill-by-jev-" + session, "tree.json"), "utf8");
+    const saved = readFileSync(join(sessionDir(cwd, session), "tree.json"), "utf8");
     assert.doesNotMatch(saved, /google-test|openai-test|offline-test|127\.0\.0\.1/);
     await run("cancel", args);
   }));
@@ -342,4 +345,65 @@ test("refusals, malformed scores and HTTP errors leave every decision to the use
   const report = await run("doctor", ["--model", "gemini"]);
   assert.match(report.jev.error, /401/);
   assert.ok(!JSON.stringify(report).includes("private-test"));
+});
+
+test("#10 and #11 changing or cleaning TMPDIR retains the exact pending batch without a second model call", async (t) => {
+  const { cwd, env, run } = sandbox(t);
+  const before = join(cwd, "tmp-before");
+  const after = join(cwd, "tmp-after");
+  mkdirSync(before);
+  mkdirSync(after);
+  env.TMPDIR = before;
+  env.XDG_STATE_HOME = join(cwd, "private-state");
+  let calls = 0;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const { questions, state } = JSON.parse(body);
+    calls++;
+    res.end(JSON.stringify({ answers: Object.fromEntries(Object.keys(questions).map(id =>
+      [id, { type: "noul", noul: state.items ? 0.58 : 0.05 }])) }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  t.after(() => { server.close(); });
+  const port = server.address();
+  assert.ok(port && typeof port === "object");
+  env.TYPESAFE_BASE_URL = "http://127.0.0.1:" + port.port;
+  const { args, session } = await run("init", [], brief);
+  const file = join(env.XDG_STATE_HOME, "grill-by-jev/sessions", session, "tree.json");
+  await run("add", args, { nodes: [{ id: "scope", title: "范围", question: "导出全部吗？", recommendation: "导出全部" }] });
+  await run("next", args);
+  await run("answer", args, { reply: "Q1 当前页", answers: [{ label: "Q1", decision: "只导出当前页", quote: "当前页" }] });
+  const veto = await run("close", args);
+  const round = await run("next", args);
+  assert.equal(veto.reconfirm[0].jev_p_supported, 0.58);
+  const count = calls;
+  env.TMPDIR = after;
+  rmSync(before, { recursive: true });
+  assert.deepEqual((await run("status", args)).review, round.review);
+  assert.deepEqual((await run("next", args)).review, round.review);
+  assert.equal(calls, count);
+  assert.ok(existsSync(file));
+  await run("answer", args, { reply: round.review.reply });
+  const closed = await run("close", args);
+  await assert.rejects(run("confirm", args, { reply: "我不确认", quote: "确认" }));
+  assert.equal((await run("status", args)).phase, "awaiting_confirmation");
+  await run("confirm", args, { reply: closed.confirmation.reply, quote: "确认" });
+  assert.ok(!existsSync(file));
+  await assert.rejects(run("status", args), /No tree/);
+});
+
+test("#10 existing temporary sessions can be resumed with the original id", async t => {
+  const { cwd, run } = sandbox(t);
+  const id = "1a243778-e99d-49ae-8670-d57a3166bf28";
+  const dir = join(cwd, "grill-by-jev-" + id);
+  mkdirSync(dir, { mode: 0o700 });
+  const old = join(dir, "tree.json");
+  const { newTree } = await import("../skills/grill-by-jev/scripts/grill.ts");
+  writeFileSync(old, JSON.stringify(newTree(brief.topic, brief.brief)), { mode: 0o600 });
+  const args = ["--session", id];
+  assert.equal((await run("status", args)).topic, brief.topic);
+  assert.ok(existsSync(join(sessionDir(cwd, id), "tree.json")));
+  assert.ok(!existsSync(old));
+  await run("cancel", args);
 });

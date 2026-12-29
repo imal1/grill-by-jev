@@ -19,6 +19,7 @@ function client(t) {
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const env = { HOME: cwd, PATH: process.env.PATH, TMPDIR: cwd, USERPROFILE: cwd,
     CLAUDE_CONFIG_DIR: join(cwd, "cc"), CODEX_HOME: join(cwd, "cx") };
+  if (process.env.NODE_V8_COVERAGE) env.NODE_V8_COVERAGE = process.env.NODE_V8_COVERAGE;
   const run = (...args) => spawnSync(process.execPath, [join(root, "install.mjs"), ...args],
     { cwd, env, encoding: "utf8", timeout: 20000 });
   function ok(...args) {
