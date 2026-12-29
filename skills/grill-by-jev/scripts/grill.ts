@@ -338,8 +338,8 @@ async function triageNodes(
         protected: round2(scores.protected),
         groupable: node.preference === true && scores.protected >= 0 && scores.protected <= 1 - judge.thresholds.auto &&
           scores.low_stakes >= MIN_PREFERENCE_SCORE && scores.low_stakes <= 1 && scores.implied >= 0 && scores.implied <= 1,
-        basis: verdict.adopt ? verdict.basis : null,
-        reason: verdict.reason,
+        basis: verdict.adopt && !node.preference ? verdict.basis : null,
+        reason: verdict.adopt && node.preference ? "Explicit preference requires user consent" : verdict.reason,
         model: result.model,
       });
     }
@@ -870,6 +870,7 @@ const placeholder = /^(?:.*[:：]\s*|[QDG]\d+\s*)?(?:[-—–…]+|暂不决定|
 const approval = /^(?:我?确认(?:全部共识|以上决定|无误|按推荐|全部)?|全部确认|同意|通过|是|ok|yes|confirm(?:ed)?|i confirm|approved)(?:[，,]\s*开工吧)?[。.!！]?$/i;
 const labelPrefix = /^(?:[QDG]?\d+\s*[,，、和]\s*)*[QDG]?\d+/i;
 const remainingApproval = /^(?:其余|其他|其它|剩下)的?(?:问题|项|题)?(?:都|一律|全部)?按[你您]?的?(?:推荐|建议|来)[。.!！]?$/;
+const declined = /不(?:确认|同意|接受|确定|按推荐)|还在考虑|再想想|暂缓|暂不决定|先等等|(?:^|[\s，,：:])(?:否|取消)(?=$|[\s，,。.!！])|\b(?:no|not yet|not sure|disagree)\b|[?？]$/i;
 
 // Check the surrounding reply as well as the excerpt. Quoting only the words after
 // a mismatching Q number must not silently move an answer to a different node.
@@ -893,6 +894,13 @@ function checkAttribution(tree: Tree, node: TreeNode, reply: string, quote: stri
   }
   for (let i = text.indexOf(quote); i !== -1; i = text.indexOf(quote, i + quote.length)) {
     const head = markers.findLast(m => m.index <= i);
+    if (accept && !node.reconfirm) {
+      // Keep the whole answer, including a negation just outside the quote,
+      // but do not apply another question's refusal to this one.
+      const end = markers.find(m => m.index > i)?.index;
+      const answer = text.slice(head?.index ?? 0, end).trim().replace(labelPrefix, "").trim();
+      if (declined.test(answer)) throw new GrillError("The user declined or has not decided.");
+    }
     if (!head) continue;
     const { numbers, labels } = head;
     if (labels.includes(node.label!)) continue;
@@ -951,7 +959,6 @@ export async function cmdAnswer(
       throw new GrillError("The quoted choice does not match the recorded option for " + what);
     }
     if (item.accept === true) {
-      if (/(?:否|\bno|不确认|不同意|取消)[。.!！]?$/i.test(value)) throw new GrillError("The user declined.");
       return node.reconfirm ? node.decision! : node.recommendation;
     }
     if (item.option !== undefined) {

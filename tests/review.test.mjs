@@ -767,3 +767,39 @@ test("#6 a cropped or negated remainder clause cannot move a numbered answer to 
   }
   assert.equal(tree.nodes.two.status, "asked");
 });
+
+test("#8 explicitly flagged preferences require consent even above the automatic threshold", async () => {
+  const tree = create(point("hover", { preference: true }), point("theme", { preference: true }), point("normal"));
+  const get = judge({ hover__low_stakes: 0.95, theme__implied: 0.98, normal__low_stakes: 0.95 });
+  const r = await cmdNext(tree, get);
+  assert.deepEqual(r.adopted.map(n => n.id), ["normal"]);
+  assert.deepEqual(r.ask.map(n => n.id), ["hover", "theme"]);
+  assert.deepEqual(r.preferences.map(n => n.label), ["Q1"]);
+  assert.equal(r.preferences[0].low_stakes, 0.95);
+  assert.equal(tree.nodes.hover.triage.basis, null);
+  assert.equal(tree.nodes.theme.status, "asked");
+  assert.equal(tree.nodes.hover.decision, undefined);
+  const reply = "Q1 按推荐";
+  await cmdAnswer(tree, { reply, answers: [{ label: "Q1", quote: reply, accept: true }] }, get);
+  assert.equal(tree.nodes.hover.status, "user");
+  assert.equal(tree.nodes.theme.status, "asked");
+});
+
+test("#13 an ordinary acceptance cannot quote around a refusal, uncertainty or question", async () => {
+  const tree = create(point("a"), point("b"));
+  const get = judge();
+  await cmdNext(tree, get);
+  const before = structuredClone(tree);
+  for (const [reply, quote] of [
+    ["Q1 我不确认，还在考虑", "Q1 我不确认，还在考虑"], ["Q1 我不确认，重新选", "确认"],
+    ["Q1 我不同意，先等等", "同意"], ["Q1: 否，需要讨论", "否"], ["Q1: no, please wait", "no"],
+    ["Q1 确认吗？", "确认"], ["Q1 暂不确定，明天再说", "暂不确定"],
+  ]) {
+    await assert.rejects(cmdAnswer(tree, { reply, answers: [{ label: "Q1", quote, accept: true }] }, get));
+    assert.deepEqual(tree, before);
+  }
+  const reply = "Q1 我不确认，还在考虑，Q2 是否显示提示: 是";
+  const result = await cmdAnswer(tree, { reply, answers: [{ label: "Q2", quote: "Q2 是否显示提示: 是", accept: true }] }, get);
+  assert.deepEqual(result.still_unanswered, ["Q1"]);
+  assert.equal(tree.nodes.b.status, "user");
+});
