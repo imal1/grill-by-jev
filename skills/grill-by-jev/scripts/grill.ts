@@ -569,9 +569,9 @@ function choices(options: unknown, recommendation: string) {
 // in the recommendation. Only expand an unambiguous choice on an open question.
 function expandLegacyChoice(node: TreeNode) {
   if (node.options || node.reconfirm || isSettled(node)) return;
-  const selected = /^选(?:择)?\s*([a-z])(?:[。.:：]\s*(.*))?$/i.exec(node.recommendation);
+  const selected = /^选(?:择)?\s*([a-z])(?:[，,；;。.:：]\s*(.*))?$/i.exec(node.recommendation);
   if (!selected) return;
-  const parts = node.question.split(/[（(]([a-z])[）)]/i);
+  const parts = node.question.split(/(?<![A-Za-z0-9])[（(]([a-z])[）)]/i);
   if (parts.length < 5) return;
   const options: Record<string, string> = {};
   for (let i = 1; i < parts.length; i += 2) {
@@ -647,19 +647,26 @@ export function cmdGiven(tree: Tree, payload: { givens?: unknown }): Out {
     const decision = typeof raw.decision === "string" ? raw.decision.trim() : "";
     const quote = typeof raw.quote === "string" ? raw.quote : "";
     if (title === "" || decision === "") throw new GrillError('Every given needs a "title" and a "decision".');
-    const index = tree.statements.findLastIndex((statement) => quoteIsVerbatim(statement.text, quote));
+    const excerpt = squash(quote);
+    const quoteOverlaps = (stored: string) => stored.includes(excerpt) || (stored.length >= 2 && excerpt.includes(stored));
+    const isNumbered = (statement: string) => {
+      if (findMarkers(tree, lineNormalize(quote)).length > 0) return true;
+      return statement.split(/\r?\n|[，,。；;]\s*(?=补充|另外|还要)/).some(line =>
+        quoteIsVerbatim(line, excerpt) && findMarkers(tree, lineNormalize(line)).some(m => m.index === 0));
+    };
+    let index = tree.statements.findLastIndex(s => quoteIsVerbatim(s.text, quote) && !isNumbered(s.text));
+    if (index === -1) index = tree.statements.findLastIndex(s => quoteIsVerbatim(s.text, quote));
     if (index === -1) {
       throw new GrillError(
         `"${title}": "quote" must be copied word for word from something the user said. Got ${JSON.stringify(quote)}.`,
       );
     }
-    const excerpt = squash(quote);
-    const duplicate = Object.values(tree.nodes).some(n => n.decision === decision ||
-      (n.reply_index === index && n.quote?.includes(excerpt))) ||
+    const duplicate = Object.values(tree.nodes).some(n =>
+      (n.decision === decision && (n.given || n.reply_index === index || n.history.some(h => h.reply_index === index))) ||
+      (n.reply_index === index && n.quote !== undefined && quoteOverlaps(n.quote)) ||
+      n.history.some(h => h.reply_index === index && h.quote !== undefined && quoteOverlaps(h.quote))) ||
       planned.some(n => n.quote === excerpt || n.decision === decision);
-    const numbered = tree.statements[index]!.text.split(/\r?\n|[，,。；;]\s*(?=补充|另外|还要)/).some(line =>
-      /^\s*[QGD]\d+/i.test(line) && quoteIsVerbatim(line, excerpt));
-    if (duplicate || numbered || placeholder.test(excerpt)) {
+    if (duplicate || isNumbered(tree.statements[index]!.text) || isPlaceholder(excerpt)) {
       throw new GrillError("Already answered or numbered. Use the original decision, supplements or overturn.");
     }
     const id = "g" + (tree.counters.g + planned.length + 1);
@@ -700,24 +707,37 @@ export function cmdRevise(tree: Tree, payload: Record<string, unknown>): Out {
   if (isDecided(node) || node.reconfirm) {
     throw new GrillError(`"${node.id}" is already decided. Only the user can change it: record that with answer/overturn.`);
   }
-  if (payload.options !== undefined) {
-    Object.assign(node, choices(payload.options, String(payload.recommendation)));
-  } else if (typeof payload.recommendation === "string" && payload.recommendation.trim()) {
-    node.recommendation = payload.recommendation.trim();
-    delete node.options;
+  const rec = typeof payload.recommendation === "string" ? payload.recommendation.trim() : "";
+  const nextChoice = payload.options !== undefined ? choices(payload.options, rec) : undefined;
+  const nextDeps = Array.isArray(payload.depends_on) ? (payload.depends_on as unknown[]).map(String) : undefined;
+  if (nextDeps) {
+    for (const dep of nextDeps) {
+      if (!tree.nodes[dep]) throw new GrillError(`"${node.id}" depends on "${dep}", which does not exist.`);
+    }
+    const previousDeps = node.depends_on;
+    node.depends_on = nextDeps;
+    try {
+      assertNoCycle(tree);
+    } catch (error) {
+      node.depends_on = previousDeps;
+      throw error;
+    }
+  }
+  if (nextChoice) {
+    Object.assign(node, nextChoice);
+  } else if (rec !== "") {
+    if (node.options && Object.hasOwn(node.options, rec)) {
+      node.recommendation = node.options[rec]!;
+    } else {
+      node.recommendation = rec;
+      delete node.options;
+    }
   }
   if (typeof payload.reason === "string") node.reason = payload.reason.trim();
   if (typeof payload.preference === "boolean") node.preference = payload.preference;
   for (const field of ["title", "question"] as const) {
     const value = payload[field];
     if (typeof value === "string" && value.trim() !== "") node[field] = value.trim();
-  }
-  if (Array.isArray(payload.depends_on)) {
-    node.depends_on = (payload.depends_on as unknown[]).map(String);
-    for (const dep of node.depends_on) {
-      if (!tree.nodes[dep]) throw new GrillError(`"${node.id}" depends on "${dep}", which does not exist.`);
-    }
-    assertNoCycle(tree);
   }
   node.status = "open";
   invalidateConfirmation(tree);
@@ -866,47 +886,98 @@ interface AnswerItem {
   quote?: string;
 }
 
-const placeholder = /^(?:.*[:：]\s*|[QDG]\d+\s*)?(?:[-—–…]+|暂不决定|暂不回答|跳过|skip)$/i;
-const approval = /^(?:我?确认(?:全部共识|以上决定|无误|按推荐|全部)?|全部确认|同意|通过|是|ok|yes|confirm(?:ed)?|i confirm|approved)(?:[，,]\s*开工吧)?[。.!！]?$/i;
+const blankPlaceholder = /^(?:(?:(?![QDG]\d+\s*[:：])[^，,。；;\r\n:：]{1,30}[:：]\s*(?:[-—–…]+|无|暂无|\(空\)|（空）|n\/a)?|[QDG]?\d+\s*[:：]\s*(?:[-—–…]+)?)|(?:[QDG]?\d+\s*[:：]?\s*)?(?:[-—–…]+|暂不决定|暂不回答))[。.!！]?$/i;
+const skipPlaceholder = /^(?:[^，,。；;\r\n:：]{1,30}[:：]\s*|[QDG]?\d+\s*[:：]?\s*)?(?:跳过|skip)[。.!！]?$/i;
+const approval = /^(?:(?:好的|没问题|可以)[，,\s]*)?(?:我?确认(?:全部共识|以上决定|无误|按推荐|全部|当前决定)?|全部确认|同意(?:以上决定|全部|当前决定)?|通过|是|好的|没问题|可以|ok|yes|lgtm|looks good|confirm(?:ed)?|i confirm|approved)(?:[，,\s]+(?:没问题|可以|无误|开工吧|开始吧|按这个来))?[。.!！]?$/i;
 const labelPrefix = /^(?:[QDG]?\d+\s*[,，、和]\s*)*[QDG]?\d+/i;
 const remainingApproval = /^(?:其余|其他|其它|剩下)的?(?:问题|项|题)?(?:都|一律|全部)?按[你您]?的?(?:推荐|建议|来)[。.!！]?$/;
-const declined = /不(?:确认|同意|接受|确定|按推荐)|还在考虑|再想想|暂缓|暂不决定|先等等|(?:^|[\s，,：:])(?:否|取消)(?=$|[\s，,。.!！])|\b(?:no|not yet|not sure|disagree)\b|[?？]$/i;
+const declined = /不(?:确认|同意|接受|确定|按推荐|行|要|能(?:确认|同意)?)|没(?:确认|同意|想好)|别(?:按推荐|确认)|还在考虑|再想想|暂缓|暂不(?:决定|确认)|待定|先等等|(?:^|[\s，,：:])(?:否|取消)(?=$|[\s，,。.!！])|(?:不过|但是|但|除了)[^，,。;；]*(?:改|换|调|等|看|讨论|不|[QDG]\d)|(?<![A-Za-z-])(?:no|not yet|not sure|disagree|don't agree|do not (?:confirm|agree)|cannot (?:confirm|agree))(?![A-Za-z-])|[?？]/i;
+const unitAfter = /^(?:\.\d|\s*(?:天|日|小时|分钟|秒|毫秒|周|月|年|次|个|条|行|页|张|元|块|倍|%|px|ms|kb|mb|gb|tb)(?![A-Za-z]))/i;
+
+const lineNormalize = (text: string): string =>
+  text.trim().replace(/[ \t]*\r?\n[ \t\r\n]*/g, "\n").replace(/[ \t]+/g, " ");
+
+function nodeMentionsSkip(node: TreeNode): boolean {
+  const texts = [node.question, node.recommendation, ...Object.values(node.options ?? {})];
+  return texts.some(text => /跳过|\bskip\b/i.test(text));
+}
+
+function isPlaceholder(text: string, nodes: TreeNode[] = []): boolean {
+  const trimmed = text.trim();
+  if (blankPlaceholder.test(trimmed)) return true;
+  return skipPlaceholder.test(trimmed) && !nodes.some(nodeMentionsSkip);
+}
+
+function findMarkers(tree: Tree, lined: string) {
+  const known = new Set(Object.values(tree.nodes).map(n => n.label).filter(Boolean));
+  const markers: { index: number; end: number; labels: string[] }[] = [];
+  const re = /(?<![A-Za-z0-9])((?:[QDG]\d+\s*[,，、和]\s*)*[QDG]\d+)|(?:^|[\n，,。;；]|\s)((?:\d+\s*[,，、和]\s*)*\d+)/gi;
+  let clauseMode: "none" | "prefixed" | "bare" = "none";
+  let breakPos = 0;
+  let prevEnd = 0;
+  for (const m of lined.matchAll(re)) {
+    const raw = m[1] ?? m[2]!;
+    const index = m.index + m[0].length - raw.length;
+    const end = m.index + m[0].length;
+    const between = lined.slice(prevEnd, index);
+    const lastBreak = Math.max(...["\n", "，", ",", "。", ";", "；"].map(ch => between.lastIndexOf(ch)));
+    if (lastBreak !== -1) {
+      clauseMode = "none";
+      breakPos = prevEnd + lastBreak + 1;
+    }
+    if (m[1]) {
+      clauseMode = "prefixed";
+      markers.push({ index, end, labels: raw.toUpperCase().split(/\s*[,，、和]\s*/) });
+    } else {
+      const atClauseStart = /^\s*$/.test(lined.slice(breakPos, index));
+      const allowed = atClauseStart || (clauseMode === "bare" && /\s$/.test(lined.slice(0, index)));
+      const labels = raw.split(/\s*[,，、和]\s*/).map(s => "Q" + s);
+      if (allowed && !unitAfter.test(lined.slice(end)) && labels.every(l => known.has(l))) {
+        clauseMode = "bare";
+        markers.push({ index, end, labels });
+      }
+    }
+    prevEnd = end;
+  }
+  return markers;
+}
 
 // Check the surrounding reply as well as the excerpt. Quoting only the words after
 // a mismatching Q number must not silently move an answer to a different node.
-function checkAttribution(tree: Tree, node: TreeNode, reply: string, quote: string, accept = false) {
-  // A single line can contain several answers ("1是 2是"). Keep the closest
-  // marker, including a number just before the quoted words.
-  const text = squash(reply);
-  const markers = [...text.matchAll(/(?:^|[\s，,。;；])((?:[QDG]?\d+\s*[,，、和]\s*)*[QDG]?\d+)/gi)].map(m => {
-    const numbers = m[1]!.toUpperCase().split(/\s*[,，、和]\s*/);
-    const labels = numbers.map(s => /^\d/.test(s) ? "Q" + s : s);
-    return { index: m.index, numbers, labels };
-  });
+function checkAttribution(tree: Tree, node: TreeNode, reply: string, quote: string, accept = false): string[] {
+  const lined = lineNormalize(reply);
+  const text = lined.replace(/\n/g, " ");
+  const markers = findMarkers(tree, lined);
   // "Q1 蓝色，其余按推荐" is an explicit exception followed by a separate
   // instruction. Never apply the latter to an exception or a pending review.
   if (remainingApproval.test(quote)) {
-    const standalone = reply.split(/[\r\n，,。;；]/).some(part => squash(part) === quote.replace(/。$/, ""));
-    if (!accept || node.reconfirm || !standalone || markers.some(m => m.labels.includes(node.label!))) {
+    const cleanQuote = quote.replace(/[。.!！]+$/, "");
+    const parts = lined.split(/[\n，,。;；!！]/).map(squash).filter(Boolean);
+    const idx = parts.findIndex(part => part.replace(/[。.!！]+$/, "") === cleanQuote);
+    const tail = idx >= 0 ? parts.slice(idx + 1).join("，") : "";
+    if (!accept || node.reconfirm || idx === -1 || markers.some(m => m.labels.includes(node.label!)) ||
+        declined.test(tail) || /不对|撤回|算了/.test(tail)) {
       throw new GrillError("Only unmentioned questions can accept a recommendation for the remaining items.");
     }
-    return;
+    return [quote];
   }
+  const segments: string[] = [];
   for (let i = text.indexOf(quote); i !== -1; i = text.indexOf(quote, i + quote.length)) {
     const head = markers.findLast(m => m.index <= i);
-    if (accept && !node.reconfirm) {
-      // Keep the whole answer, including a negation just outside the quote,
-      // but do not apply another question's refusal to this one.
-      const end = markers.find(m => m.index > i)?.index;
-      const answer = text.slice(head?.index ?? 0, end).trim().replace(labelPrefix, "").trim();
-      if (declined.test(answer)) throw new GrillError("The user declined or has not decided.");
-    }
-    if (!head) continue;
-    const { numbers, labels } = head;
-    if (labels.includes(node.label!)) continue;
-    const mismatch = labels.find((l, j) => l === numbers[j] || Object.values(tree.nodes).some(n => n.label === l));
+    const end = markers.find(m => m.index > i)?.index;
+    const prefixStart = head
+      ? Math.max(0, ...["\n", "，", ",", "。", ";", "；"].map(ch => lined.lastIndexOf(ch, head.index - 1) + 1))
+      : 0;
+    const beforeHead = head ? text.slice(prefixStart, head.index).trim() : "";
+    const afterHead = text.slice(head ? head.end : 0, end).replace(/^[）)】\s:：]+/, "").replace(/[，,。;；]+$/, "").trim();
+    const segment = beforeHead ? `${beforeHead} ${afterHead}` : afterHead;
+    segments.push(segment);
+    if (accept && !node.reconfirm && declined.test(segment)) throw new GrillError("The user declined or has not decided.");
+    if (!head || head.labels.includes(node.label!)) continue;
+    const mismatch = head.labels.find(l => l !== node.label);
     if (mismatch) throw new GrillError(node.label + ": the quote answers " + mismatch + ", not " + node.label + ".");
   }
+  return segments;
 }
 
 export async function cmdAnswer(
@@ -917,9 +988,6 @@ export async function cmdAnswer(
   if (tree.phase === "confirmed") throw new GrillError("This session is already confirmed.");
   const reply = typeof payload.reply === "string" ? payload.reply : "";
   if (reply.trim() === "") throw new GrillError('answer needs "reply": the user\'s message, word for word.');
-  if (reply.split(/\r?\n/).every(line => !line.trim() || placeholder.test(line.trim()))) {
-    throw new GrillError("An empty or skipped form is not an answer.");
-  }
   const batch = reply.startsWith("确认复核 [");
   const review = batch && tree.review_id ? pendingReview(tree) : undefined;
   if (batch && (reply !== review?.reply || payload.answers || payload.overturn || payload.supplements || payload.conflicts)) {
@@ -931,20 +999,30 @@ export async function cmdAnswer(
   const supplements = (Array.isArray(payload.supplements) ? payload.supplements : []) as AnswerItem[];
   const overturn = (Array.isArray(payload.overturn) ? payload.overturn : []) as AnswerItem[];
   const resolutions = (Array.isArray(payload.conflicts) ? payload.conflicts : []) as AnswerItem[];
+  const targetNodes = [...answers, ...overturn, ...supplements]
+    .map(item => {
+      const ref = String(item.label ?? item.id ?? "");
+      return tree.nodes[ref] ?? Object.values(tree.nodes).find(n => n.label === ref);
+    })
+    .filter((n): n is TreeNode => n !== undefined);
+  if (reply.split(/\r?\n/).every(line => !line.trim() || isPlaceholder(line, targetNodes))) {
+    throw new GrillError("An empty or skipped form is not an answer.");
+  }
   if (answers.length + overturn.length + supplements.length + resolutions.length === 0) {
     throw new GrillError("answer needs at least one entry in answers, supplements, overturn or conflicts.");
   }
 
   // Validate everything before touching the tree, so a bad entry records nothing.
-  const quoteOf = (item: AnswerItem, what: string): string => {
+  const quoteOf = (item: AnswerItem, what: string, node?: TreeNode): string => {
     const quote = typeof item.quote === "string" ? item.quote : "";
     if (!quoteIsVerbatim(reply, quote)) {
       throw new GrillError(
         `${what}: "quote" must be copied word for word from the user's reply. Got ${JSON.stringify(quote)}.`,
       );
     }
-    if (placeholder.test(quote.trim()) ||
-        reply.split(/\r?\n/).some(line => placeholder.test(line.trim()) && quoteIsVerbatim(line, quote))) {
+    const scope = node ? [node] : [];
+    const usableLines = reply.split(/\r?\n/).filter(line => line.trim() && !isPlaceholder(line, scope));
+    if (isPlaceholder(quote, scope) || !usableLines.some(line => quoteIsVerbatim(line, quote))) {
       throw new GrillError("An empty or skipped field is not an answer.");
     }
     return squash(quote);
@@ -954,9 +1032,23 @@ export async function cmdAnswer(
       throw new GrillError("Give only one of accept, option or decision for " + what);
     }
     const value = quote.replace(labelPrefix, "").replace(/^\s*[:：]?\s*/, "");
-    const pick = /^(?:选(?:择)?\s*)?([a-z])(?:[。.）)、:：]|$)/i.exec(value)?.[1]?.toLowerCase();
-    if (pick && node.options && (item.accept ? node.options[pick] !== node.recommendation : pick !== item.option)) {
-      throw new GrillError("The quoted choice does not match the recorded option for " + what);
+    const pickMatch = /^(?:选(?:择)?\s*[（(]?([a-z])[）)]?(?:[\s,，。.）)、:：]|$)|[（(]([a-z])[）)](?:[\s,，。.）)、:：]|$)|([a-z])(?:[,，。.）)、:：]|(?:\s+(?![A-Za-z]))|$))/i.exec(value);
+    const pick = (pickMatch?.[1] ?? pickMatch?.[2] ?? pickMatch?.[3])?.toLowerCase();
+    if (pick && node.options) {
+      const target = node.reconfirm ? node.decision : node.recommendation;
+      if (item.accept && node.options[pick] !== target) {
+        throw new GrillError("The quoted choice does not match the recorded option for " + what);
+      }
+      if (item.option !== undefined && pick !== item.option) {
+        throw new GrillError("The quoted choice does not match the recorded option for " + what);
+      }
+      if (item.decision !== undefined) {
+        const text = typeof item.decision === "string" ? item.decision.trim() : "";
+        if (/^(?:选(?:择)?\s*)?[a-z][。.]?$/i.test(text) ||
+            Object.entries(node.options).some(([k, v]) => k !== pick && v === text)) {
+          throw new GrillError("The quoted choice does not match the recorded option for " + what);
+        }
+      }
     }
     if (item.accept === true) {
       return node.reconfirm ? node.decision! : node.recommendation;
@@ -970,35 +1062,43 @@ export async function cmdAnswer(
     throw new GrillError(`${what}: give either "accept": true or a "decision".`);
   };
 
-  const planned: { node: TreeNode; decision: string; quote: string; overturned: boolean; supplement?: boolean }[] = [];
+  const planned: { node: TreeNode; decision: string; quote: string; overturned: boolean; supplement: boolean }[] = [];
   for (const item of answers) {
     const ref = String(item.label ?? item.id ?? "");
     const node = requireNode(tree, ref);
     if (node.status !== "asked") {
       throw new GrillError(`${ref} was not asked this round (status: ${node.status}). To change a settled one, use overturn.`);
     }
-    const quote = quoteOf(item, ref);
-    if (!batch) checkAttribution(tree, node, reply, quote, item.accept);
+    expandLegacyChoice(node);
+    const quote = quoteOf(item, ref, node);
+    const segments = batch ? [] : checkAttribution(tree, node, reply, quote, item.accept);
     const decision = decisionOf(item, node, ref, quote);
     if (!batch && node.reconfirm && decision === node.decision) {
-      const line = reply.split(/\r?\n/).find(s => squash(s) === quote) ?? reply.trim();
-      const explicit = line.trim().replace(labelPrefix, "").replace(/^\s*[:：]?\s*/, "");
-      if (!approval.test(explicit)) throw new GrillError("Reconfirmation needs an explicit approval of the current decision.");
+      const approved = segments.every(seg => {
+        const rest = seg.replace(/[。.!！]?$/, "");
+        return !declined.test(seg) && (approval.test(seg) ||
+          (rest.endsWith(node.decision!) && approval.test(rest.slice(0, -node.decision!.length).replace(/[，,\s:：]+(?:保留)?$/, ""))));
+      });
+      if (!approved) throw new GrillError("Reconfirmation needs an explicit approval of the current decision.");
     }
-    planned.push({ node, decision, quote, overturned: false });
+    planned.push({ node, decision, quote, overturned: false, supplement: false });
   }
-  for (const item of [...overturn, ...supplements]) {
-    const ref = String(item.label ?? item.id ?? "");
-    const node = requireNode(tree, ref);
-    if (!isDecided(node)) throw new GrillError(`${ref} is not settled yet, so there is nothing to overturn.`);
-    if (typeof item.decision !== "string" || item.decision.trim() === "") {
-      throw new GrillError(`${ref}: overturn needs the new "decision".`);
+  for (const [kind, items] of [["overturn", overturn], ["supplements", supplements]] as const) {
+    const supplement = kind === "supplements";
+    for (const item of items) {
+      const ref = String(item.label ?? item.id ?? "");
+      const node = requireNode(tree, ref);
+      if (!isDecided(node) && !(supplement && node.reconfirm)) {
+        throw new GrillError(`${ref} is not settled yet, so there is nothing to ${supplement ? "supplement" : "overturn"}.`);
+      }
+      if (typeof item.decision !== "string" || item.decision.trim() === "") {
+        throw new GrillError(`${ref}: ${supplement ? "supplements" : "overturn"} needs the new "decision".`);
+      }
+      const quote = quoteOf(item, ref, node);
+      checkAttribution(tree, node, reply, quote);
+      const decision = (supplement ? node.decision + " " : "") + item.decision.trim();
+      planned.push({ node, decision, quote, overturned: !supplement, supplement });
     }
-    const quote = quoteOf(item, ref);
-    checkAttribution(tree, node, reply, quote);
-    const supplement = supplements.includes(item);
-    const decision = (supplement ? node.decision + " " : "") + item.decision.trim();
-    planned.push({ node, decision, quote, overturned: true, supplement });
   }
   if (new Set(planned.map(item => item.node)).size !== planned.length) throw new GrillError("Duplicate answer for a decision.");
   const plannedResolutions: { conflict: Conflict; resolution: string; quote: string }[] = [];
@@ -1019,10 +1119,12 @@ export async function cmdAnswer(
   for (const { node, decision, quote, overturned, supplement } of planned) {
     const previous = node.status === "auto" ? node.triage?.model ?? "jev" : node.status === "user" ? "user" : undefined;
     const changed = node.decision !== decision;
-    const verified = node.reconfirm && !changed;
+    const quoteChanged = overturned && !changed && node.quote !== quote;
+    const verified = node.reconfirm && !changed && !supplement;
     if (node.reconfirm) delete tree.review_id;
-    if (supplement && node.quote) {
-      node.supporting_quotes = [...(node.supporting_quotes ?? []), node.quote];
+    if (supplement) {
+      const prior = node.quote ?? `原代定(${node.triage?.model ?? "JEV"}): ${node.decision ?? ""}`;
+      node.supporting_quotes = [...(node.supporting_quotes ?? []), prior];
     } else if (changed) {
       delete node.supporting_quotes;
     }
@@ -1032,7 +1134,7 @@ export async function cmdAnswer(
       node.quote = quote;
       node.reply_index = replyIndex;
     }
-    if (changed) {
+    if (changed || quoteChanged) {
       node.rev += 1;
       delete node.reconfirmed;
       delete node.support;
@@ -1041,13 +1143,19 @@ export async function cmdAnswer(
     delete node.reconfirm;
     const event = verified ? "reconfirmed" : supplement ? "supplemented" : overturned ? "overturned by user" : "answered by user";
     node.history.push({ at: now(), event, detail: decision, quote, reply_index: replyIndex });
-    recorded.push({ label: node.label, id: node.id, decision, ...(overturned ? { overturned: previous } : {}) });
-    if ((overturned || node.rev > 1) && changed) {
+    recorded.push({
+      label: node.label,
+      id: node.id,
+      decision,
+      ...(overturned ? { overturned: previous } : supplement ? { supplemented: true } : {}),
+    });
+    if ((overturned || supplement || node.rev > 1) && changed) {
       for (const other of Object.values(tree.nodes)) {
         if (other.depends_on.includes(node.id) && other.status !== "dropped") revisit.add(other.id);
       }
     }
   }
+  pendingReview(tree);
   for (const { conflict, resolution, quote } of plannedResolutions) {
     conflict.status = "resolved";
     conflict.resolution = resolution;
@@ -1113,6 +1221,7 @@ export async function cmdClose(tree: Tree, getJudge: JudgeSource): Promise<Out> 
 
   const warnings: string[] = [];
   if (report.created.length > 0) {
+    invalidateConfirmation(tree);
     return {
       closed: false,
       vetoed_by: "conflict",
@@ -1123,6 +1232,7 @@ export async function cmdClose(tree: Tree, getJudge: JudgeSource): Promise<Out> 
   }
   if (unsupported.length > 0) {
     if (tree.end_vetoes < MAX_END_VETOES) {
+      invalidateConfirmation(tree);
       tree.end_vetoes += 1;
       for (const node of unsupported) {
         node.status = "asked";
@@ -1141,6 +1251,7 @@ export async function cmdClose(tree: Tree, getJudge: JudgeSource): Promise<Out> 
           id: node.id,
           title: node.title,
           recorded_decision: node.decision,
+          original_recommendation: node.recommendation,
           quote: node.quote,
           jev_p_supported: node.support?.p,
         })),
@@ -1187,8 +1298,10 @@ export function cmdConfirm(tree: Tree, payload: { reply?: unknown; quote?: unkno
   if (!quoteIsVerbatim(reply, quote)) {
     throw new GrillError('confirm needs the user\'s "reply" and a "quote" copied word for word from it.');
   }
-  const exact = tree.confirmation_id && reply === confirmation(tree).reply;
-  if ((!exact && !approval.test(reply.trim())) || (quote !== reply && !approval.test(quote.trim()))) {
+  const currentReply = tree.confirmation_id ? confirmation(tree).reply : undefined;
+  const exact = currentReply !== undefined && reply === currentReply;
+  const header = currentReply?.split("\n")[0];
+  if ((!exact && !approval.test(reply.trim())) || (quote !== reply && quote !== header && !approval.test(quote.trim()))) {
     throw new GrillError("Expected explicit approval of the current list. Clarify changes or an incomplete confirmation.");
   }
   tree.statements.push({ at: now(), kind: "confirmation", text: reply });
@@ -1317,7 +1430,10 @@ function sessionFile(id: string): string {
       const tree = load(old);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
       pendingReview(tree);
-      if (tree.phase === "awaiting_confirmation") confirmation(tree);
+      if (tree.phase === "awaiting_confirmation") {
+        confirmation(tree);
+        tree.final_check ??= { warnings: [], jev: { ok: true } };
+      }
       save(file, tree);
       discardSession(old);
     }

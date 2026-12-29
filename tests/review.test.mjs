@@ -803,3 +803,218 @@ test("#13 an ordinary acceptance cannot quote around a refusal, uncertainty or q
   assert.deepEqual(result.still_unanswered, ["Q1"]);
   assert.equal(tree.nodes.b.status, "user");
 });
+
+test("#6 #13 numbers inside answers never bypass refusals or break remaining approvals, and Chinese/bracketed labels are caught", async () => {
+  const tree = create(...Array.from({ length: 12 }, (_, i) => point("n" + (i + 1))));
+  const get = judge();
+  await cmdNext(tree, get);
+  const before = structuredClone(tree);
+  for (const [reply, label, quote] of [
+    ["Q1 3天太久，我不同意", "Q1", "Q1 3天太久，我不同意"],
+    ["Q1 100 条够吗？", "Q1", "Q1 100 条够吗？"],
+    ["Q1 同意，Q2否", "Q2", "Q2否"],
+    ["Q1 确认吗？再看看", "Q1", "确认"],
+    ["Q1 同意，不过还要改一下", "Q1", "同意"],
+    ["Q1 我没确认", "Q1", "Q1 我没确认"],
+    ["Q1 不行", "Q1", "Q1 不行"],
+    ["Q1 不要按推荐", "Q1", "按推荐"],
+    ["Q1 I don't agree", "Q1", "agree"],
+    ["其余按推荐，不对，暂不决定", "Q2", "其余按推荐"],
+    ["先别急，其余按推荐，这句撤回", "Q2", "其余按推荐"],
+  ]) {
+    await assert.rejects(cmdAnswer(tree, { reply, answers: [{ label, quote, accept: true }] }, get), reply);
+  }
+  for (const reply of ["关于Q10两种都支持", "(Q10) 两种都支持", "（Q10）两种都支持"]) {
+    await assert.rejects(cmdAnswer(tree, { reply, answers: [{ label: "Q12", decision: "两种都支持", quote: "两种都支持" }] }, get), /Q10/);
+  }
+  assert.deepEqual(tree, before);
+  await cmdAnswer(tree, { reply: "Q1 超过 2 MB 时按推荐", answers: [{ label: "Q1", quote: "按推荐", accept: true }] }, get);
+  await cmdAnswer(tree, { reply: "Q2 用 no-cache，同意", answers: [{ label: "Q2", quote: "Q2 用 no-cache，同意", accept: true }] }, get);
+  await cmdAnswer(tree, { reply: "Q3 保留 2 天，其余按推荐！", answers: [
+    { label: "Q3", decision: "保留 2 天", quote: "Q3 保留 2 天" },
+    ...Array.from({ length: 9 }, (_, i) => ({ label: "Q" + (i + 4), quote: "其余按推荐", accept: true })),
+  ] }, get);
+  assert.equal(tree.nodes.n3.decision, "保留 2 天");
+  assert.equal(tree.nodes.n4.status, "user");
+});
+
+test("#2 #9 #13 multi-line refusals cannot bypass reconfirm, while single-line multi-reconfirm, partial status and clear approvals work", async () => {
+  const { tree, get } = await review();
+  const before = structuredClone(tree);
+  for (const [reply, quote] of [["Q1 我不确认\n确认", "确认"], ["我不确认 Q1\n同意", "同意"]]) {
+    await assert.rejects(cmdAnswer(tree, { reply, answers: [{ label: "Q1", accept: true, quote }] }, get), /explicit/);
+  }
+  assert.deepEqual(tree, before);
+  const partial = structuredClone(tree);
+  await cmdAnswer(partial, { reply: "Q1 确认，保留排除图片后继续", answers: [
+    { label: "Q1", accept: true, quote: "Q1 确认，保留排除图片后继续" },
+  ] }, get);
+  assert.deepEqual(cmdStatus(partial).review.items.map(x => x.label), ["Q2"]);
+  const both = structuredClone(tree);
+  await cmdAnswer(both, { reply: "Q1 确认，Q2 确认", answers: [
+    { label: "Q1", accept: true, quote: "Q1 确认" },
+    { label: "Q2", accept: true, quote: "Q2 确认" },
+  ] }, get);
+  const closed = await cmdClose(both, get);
+  assert.equal(closed.closed, true);
+  for (const reply of ["确认，没问题", "好的，确认", "LGTM", "looks good"]) {
+    assert.equal(cmdConfirm(structuredClone(both), { reply, quote: reply }).confirmed, true);
+  }
+  const header = closed.confirmation.reply.split("\n")[0];
+  assert.equal(cmdConfirm(both, { reply: closed.confirmation.reply, quote: header }).confirmed, true);
+  const edited = structuredClone(tree);
+  await cmdAnswer(edited, { reply: "Q1 确认，Q2 不同意，改成取消", answers: [
+    { label: "Q1", accept: true, quote: "Q1 确认" },
+    { label: "Q2", decision: "取消", quote: "Q2 不同意，改成取消" },
+  ] }, get);
+  assert.equal(edited.nodes.large.decision, "取消");
+});
+
+test("#3 option parsing supports punctuation/parentheses, qualified decisions, legacy questions and atomic revise", async () => {
+  const tree = create(
+    point("fmt", { options: { a: "导出 CSV", b: "导出 JSON" }, recommendation: "a" }),
+    point("math", { question: "计算 f(x) 时：(a) 向上取整 (b) 向下取整", recommendation: "选 a，四舍五入" }),
+    point("dep", { depends_on: ["fmt"] }),
+  );
+  const get = judge({ fmt: 0.4 });
+  assert.throws(() => cmdRevise(tree, { id: "fmt", recommendation: "b", depends_on: ["dep"] }), /cycle/);
+  assert.equal(tree.nodes.fmt.recommendation, "导出 CSV");
+  cmdRevise(tree, { id: "fmt", recommendation: "b" });
+  assert.equal(tree.nodes.fmt.recommendation, "导出 JSON");
+  assert.equal(tree.nodes.fmt.options.a, "导出 CSV");
+  cmdRevise(tree, { id: "fmt", recommendation: "a" });
+  await cmdNext(tree, get);
+  assert.equal(tree.nodes.math.options.x, undefined);
+  assert.equal(tree.nodes.math.recommendation, "向上取整");
+  assert.equal(tree.nodes.math.reason, "四舍五入");
+  await assert.rejects(cmdAnswer(tree, { reply: "Q1 选 b，因为简单", answers: [
+    { label: "Q1", accept: true, quote: "Q1 选 b，因为简单" },
+  ] }, get), /does not match/);
+  await assert.rejects(cmdAnswer(tree, { reply: "Q1: a。但超时改 5 秒", answers: [
+    { label: "Q1", decision: "选 a", quote: "Q1: a。但超时改 5 秒" },
+  ] }, get), /does not match/);
+  await assert.rejects(cmdAnswer(tree, { reply: "Q1: b", answers: [
+    { label: "Q1", decision: "导出 CSV", quote: "Q1: b" },
+  ] }, get), /does not match/);
+  const qualified = structuredClone(tree);
+  await cmdAnswer(qualified, { reply: "Q1: a。但超时改 5 秒", answers: [
+    { label: "Q1", decision: "导出 CSV，但超时改 5 秒", quote: "Q1: a。但超时改 5 秒" },
+  ] }, get);
+  assert.equal(qualified.nodes.fmt.decision, "导出 CSV，但超时改 5 秒");
+  await cmdAnswer(tree, { reply: "Q1 选 b，因为简单\nQ2 (b)", answers: [
+    { label: "Q1", option: "b", quote: "Q1 选 b，因为简单" },
+    { label: "Q2", option: "b", quote: "Q2 (b)" },
+  ] }, get);
+  assert.equal(tree.nodes.fmt.decision, "导出 JSON");
+  assert.equal(tree.nodes.math.decision, "向下取整");
+  await cmdNext(tree, get);
+  await cmdAnswer(tree, { reply: "Q3 是", answers: [{ label: "Q3", accept: true, quote: "Q3 是" }] }, get);
+  const veto = await cmdClose(tree, get);
+  assert.equal(veto.reconfirm[0].original_recommendation, "导出 CSV");
+  await cmdNext(tree, get);
+  await assert.rejects(cmdAnswer(tree, { reply: "Q1 选 a", answers: [{ label: "Q1", accept: true, quote: "Q1 选 a" }] }, get), /does not match/);
+  await cmdAnswer(tree, { reply: "Q1 选 a", answers: [{ label: "Q1", decision: "导出 CSV", quote: "Q1 选 a" }] }, get);
+  assert.equal(tree.nodes.fmt.decision, "导出 CSV");
+  // Legacy pre-asked node expands on direct answer without running next first.
+  const preAsked = create(point("old", { question: "选哪个？(a) 方案一 (b) 方案二", recommendation: "选 a，简单" }));
+  Object.assign(preAsked.nodes.old, { status: "asked", label: "Q1" });
+  await cmdAnswer(preAsked, { reply: "Q1 是", answers: [{ label: "Q1", accept: true, quote: "Q1 是" }] }, get);
+  assert.equal(preAsked.nodes.old.decision, "方案一");
+});
+
+test("#7 #9 placeholders reject empty notes and skip tokens without blocking inline notes or domain skip answers", async () => {
+  const tree = create(
+    point("fmt", { recommendation: "CSV" }),
+    point("empty", { question: "遇到空行如何处理？", options: { a: "跳过", b: "报错" }, recommendation: "a" }),
+  );
+  const get = judge();
+  await cmdNext(tree, get);
+  const before = structuredClone(tree);
+  for (const reply of ["需要调整的内容（可选）:", "备注：无", "备注：暂无", "备注：(空)", "备注: N/A", "2 暂不决定", "Q2 暂不决定。", "Q1: 跳过"]) {
+    await assert.rejects(cmdAnswer(tree, { reply, answers: [{ label: "Q1", accept: true, quote: reply }] }, get), reply);
+  }
+  assert.deepEqual(tree, before);
+  await cmdAnswer(tree, { reply: "Q1: 确定用 CSV，备注: —", answers: [
+    { label: "Q1", accept: true, quote: "Q1: 确定用 CSV" },
+  ] }, get);
+  await cmdAnswer(tree, { reply: "Q2: 跳过", answers: [{ label: "Q2", decision: "跳过", quote: "Q2: 跳过" }] }, get);
+  assert.equal(tree.nodes.fmt.decision, "CSV");
+  assert.equal(tree.nodes.empty.decision, "跳过");
+  const cross = create(point("one"), point("two"));
+  await cmdNext(cross, get);
+  await cmdAnswer(cross, { reply: "Q1: 是\n是否需要调整: —", answers: [{ label: "Q1", accept: true, quote: "是" }] }, get);
+  await cmdAnswer(cross, { reply: "Q2: 无", answers: [{ label: "Q2", decision: "无", quote: "Q2: 无" }] }, get);
+  assert.equal(cross.nodes.one.status, "user");
+  assert.equal(cross.nodes.two.decision, "无");
+});
+
+test("#4 cmdGiven blocks bare-number, wider, supplemented and cross-line duplicates without blocking unrelated short decisions", async () => {
+  const tree = newTree("导出", "不要用第三方服务。导出行数不限制。在红框中添加生成按钮。");
+  cmdAdd(tree, { nodes: [point("timeout"), point("api")] });
+  const get = judge();
+  await cmdNext(tree, get);
+  await cmdAnswer(tree, { reply: "Q1 不限制，因为不要用第三方服务\n2 支持四种接口", answers: [
+    { label: "Q1", decision: "不限制", quote: "Q1 不限制" },
+  ] }, get);
+  // Bare-number answer for still-unanswered Q2 must be blocked by cmdGiven.
+  assert.throws(() => cmdGiven(tree, { givens: [{ title: "裸号接口", decision: "支持四种接口", quote: "2 支持四种接口" }] }));
+  await cmdAnswer(tree, { reply: "2 支持四种接口", answers: [
+    { label: "Q2", decision: "支持四种接口", quote: "2 支持四种接口" },
+  ] }, get);
+  // Opening-brief constraint still records even though Q1 reply echoed the same phrase.
+  cmdGiven(tree, { givens: [
+    { title: "零依赖", decision: "不要用第三方服务", quote: "不要用第三方服务" },
+    { title: "导出行数", decision: "不限制", quote: "导出行数不限制" },
+    { title: "按钮", decision: "添加生成按钮", quote: "添加生成按钮" },
+  ] });
+  assert.throws(() => cmdGiven(tree, { givens: [{ title: "重复按钮", decision: "红框按钮", quote: "在红框中添加生成按钮" }] }));
+  assert.throws(() => cmdGiven(tree, { givens: [{ title: "跨行", decision: "综合", quote: "Q1 不限制，因为不要用第三方服务\n2 支持四种接口" }] }));
+  await cmdAnswer(tree, { reply: "Q2 还要限流", supplements: [{ label: "Q2", decision: "还要限流", quote: "Q2 还要限流" }] }, get);
+  assert.throws(() => cmdGiven(tree, { givens: [{ title: "旧接口", decision: "四种接口", quote: "2 支持四种接口" }] }));
+  assert.equal(tree.counters.g, 3);
+});
+
+test("#5 supplements preserve auto-adopted provenance, work on reconfirm nodes, and same-decision overturn re-verifies", async () => {
+  const tree = create(point("mode"), point("tip"));
+  const get = judge({ mode__low_stakes: 0.95, tip: 0.4 });
+  await cmdNext(tree, get);
+  await assert.rejects(cmdAnswer(tree, { reply: "Q1 补充", supplements: [{ label: "Q1", decision: "补充", quote: "Q1 补充" }] }, get), /supplement/);
+  await assert.rejects(cmdAnswer(tree, { reply: "D1 补充", supplements: [{ label: "D1", decision: " ", quote: "D1 补充" }] }, get), /supplements/);
+  const supAuto = await cmdAnswer(tree, { reply: "D1 还要保留表头", supplements: [
+    { label: "D1", decision: "还要保留表头", quote: "D1 还要保留表头" },
+  ] }, get);
+  assert.equal(supAuto.recorded[0].supplemented, true);
+  assert.equal(supAuto.recorded[0].overturned, undefined);
+  assert.match(exportMarkdown(tree), /原代定\(offline\): 旧建议 mode.*D1 还要保留表头/);
+  await cmdAnswer(tree, { reply: "Q1 只排除图片", answers: [{ label: "Q1", decision: "只排除图片", quote: "Q1 只排除图片" }] }, get);
+  await cmdClose(tree, get);
+  await cmdNext(tree, get);
+  await cmdAnswer(tree, { reply: "Q1 还要弹窗", supplements: [{ label: "Q1", decision: "还要弹窗", quote: "Q1 还要弹窗" }] }, get);
+  assert.equal(tree.nodes.tip.reconfirm, undefined);
+  assert.deepEqual(tree.nodes.tip.supporting_quotes, ["Q1 只排除图片"]);
+  const revBefore = tree.nodes.tip.rev;
+  await cmdAnswer(tree, { reply: "Q1 依然只排除图片且弹窗", overturn: [
+    { label: "Q1", decision: tree.nodes.tip.decision, quote: "Q1 依然只排除图片且弹窗" },
+  ] }, get);
+  assert.equal(tree.nodes.tip.rev, revBefore + 1);
+  assert.equal(tree.nodes.tip.support, undefined);
+});
+
+test("#11 #12 cmdClose invalidates stale awaiting_confirmation state when vetoed by conflict or weak support", async () => {
+  for (const scores of [{ a: 0.4 }, { pair0: 0.99 }]) {
+    const tree = create(point("a"), point("b"));
+    const get = judge();
+    await cmdNext(tree, get);
+    await cmdAnswer(tree, { reply: "Q1 一\nQ2 二", answers: [
+      { label: "Q1", decision: "一", quote: "Q1 一" },
+      { label: "Q2", decision: "二", quote: "Q2 二" },
+    ] }, async () => { throw new Error("offline"); });
+    tree.phase = "awaiting_confirmation";
+    tree.confirmation_id = "legacy-id";
+    const out = await cmdClose(tree, judge(scores));
+    assert.equal(out.closed, false);
+    assert.equal(tree.phase, "grilling");
+    assert.equal(cmdStatus(tree).confirmation, undefined);
+    assert.throws(() => cmdConfirm(tree, { reply: "确认", quote: "确认" }), /close/);
+  }
+});

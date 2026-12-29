@@ -475,8 +475,10 @@ test("#10 a linked legacy session is never migrated or deleted", async t => {
   assert.ok(!existsSync(sessionDir(cwd, id)));
 });
 
-test("#10 a pre-upgrade final list keeps its identity between status and confirm", async t => {
-  const { cwd, run } = sandbox(t);
+test("#10 a pre-upgrade final list keeps its identity between status, close and confirm without rescoring", async t => {
+  const { cwd, env, run } = sandbox(t);
+  delete env.TYPESAFE_API_KEY;
+  delete env.TYPESAFE_BASE_URL;
   const { newTree } = await import("../skills/grill-by-jev/scripts/grill.ts");
   const id = "4a243778-e99d-49ae-8670-d57a3166bf28";
   const dir = join(cwd, "grill-by-jev-" + id);
@@ -487,6 +489,7 @@ test("#10 a pre-upgrade final list keeps its identity between status and confirm
   const args = ["--session", id];
   const reply = (await run("status", args)).confirmation.reply;
   assert.equal((await run("status", args)).confirmation.reply, reply);
+  assert.equal((await run("close", args)).confirmation.reply, reply);
   assert.equal((await run("confirm", args, { reply, quote: "确认" })).confirmed, true);
   assert.ok(!existsSync(sessionDir(cwd, id)));
 });
