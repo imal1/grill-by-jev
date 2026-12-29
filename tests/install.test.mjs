@@ -19,6 +19,7 @@ function client(t) {
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const env = { HOME: cwd, PATH: process.env.PATH, TMPDIR: cwd, USERPROFILE: cwd,
     CLAUDE_CONFIG_DIR: join(cwd, "cc"), CODEX_HOME: join(cwd, "cx") };
+  if (process.env.NODE_V8_COVERAGE) env.NODE_V8_COVERAGE = process.env.NODE_V8_COVERAGE;
   const run = (...args) => spawnSync(process.execPath, [join(root, "install.mjs"), ...args],
     { cwd, env, encoding: "utf8", timeout: 20000 });
   function ok(...args) {
@@ -214,4 +215,160 @@ test("installed Claude hook works in paths containing spaces and quotes and neve
   assert.deepEqual(report.entries.map((e) => e.action), ["augment", "native"]);
   ok("uninstall", "--agent", "claude");
   assert.deepEqual(paths.map(text), original);
+});
+
+test("both entry points explain usage and reject ambiguous operations and absent installations", (t) => {
+  const { cwd, env, ok, run } = client(t);
+  const setup = (...args) => spawnSync(process.execPath, [join(source, "scripts/setup.mjs"), ...args],
+    { cwd, env, encoding: "utf8" });
+  assert.match(ok("--help"), /install\.mjs/);
+  assert.match(setup("--help").stdout, /scripts\/setup\.mjs/);
+  assert.match(setup().stderr, /未发现/);
+  assert.match(setup("install", "--agent", "claude").stderr, /未找到/);
+  assert.match(run().stderr, /未发现客户端/);
+  for (const args of [["update"], ["install", "doctor"], ["--agent", "other"]]) {
+    assert.match(run(...args).stderr, /--help/);
+  }
+});
+
+test("setup detects host-owned global links and shared Codex installations without taking ownership", t => {
+  const { cwd, env, cc, cx } = client(t);
+  env.PATH = cwd;
+  const shared = join(cwd, ".agents/skills/grill-by-jev");
+  const claude = join(cc, "skills/grill-by-jev");
+  for (const path of [shared, claude]) {
+    mkdirSync(dirname(path), { recursive: true });
+    symlinkSync(source, path, "dir");
+  }
+  const setup = (...args) => {
+    const proc = spawnSync(process.execPath, [join(source, "scripts/setup.mjs"), ...args], { cwd, env, encoding: "utf8" });
+    assert.equal(proc.status, 0, proc.stderr);
+    return proc.stdout;
+  };
+  assert.deepEqual(JSON.parse(setup()).map(x => x.installed), [false, false]);
+  setup("install", "--agent", "all");
+  assert.ok(text(join(cx, "AGENTS.md")).includes(shared));
+  assert.deepEqual(JSON.parse(setup()).map(x => x.installed), [true, true]);
+  setup("uninstall", "--agent", "all");
+  for (const path of [shared, claude]) assert.equal(realpathSync(path), source);
+  assert.ok(!existsSync(join(cx, "AGENTS.md")));
+  assert.ok(!existsSync(join(cc, "settings.json")));
+});
+
+test("uninstall keeps unrelated hooks sharing the same matcher and settings added by the user", t => {
+  const { ok, cc } = client(t);
+  const path = join(cc, "settings.json");
+  ok("install", "--agent", "claude");
+  const data = JSON.parse(text(path));
+  const group = data.hooks.UserPromptExpansion[0];
+  group.hooks.push({ type: "command", command: "leave alone" });
+  data.hooks.PostToolUse = [];
+  put(path, JSON.stringify(data));
+  ok("uninstall", "--agent", "claude");
+  assert.deepEqual(JSON.parse(text(path)).hooks, {
+    UserPromptExpansion: [{ matcher: group.matcher, hooks: [{ type: "command", command: "leave alone" }] }],
+    PostToolUse: [],
+  });
+});
+
+test("invalid settings and symlinked config files fail closed without modifying either client", t => {
+  const { run, cc, cx } = client(t);
+  const settings = join(cc, "settings.json");
+  for (const bad of ["[]", "null", '"settings"']) {
+    put(settings, bad);
+    assert.match(run("--agent", "all").stderr, /格式错误/);
+    assert.equal(text(settings), bad);
+    assert.ok(!existsSync(cx));
+  }
+  put(settings, "{}");
+  mkdirSync(cx);
+  symlinkSync(settings, join(cx, "AGENTS.md"));
+  assert.match(run("--agent", "all").stderr, /不是普通文件/);
+  assert.equal(text(settings), "{}");
+  assert.ok(!existsSync(join(cc, "skills")));
+});
+
+test("a failure creating the second client link restores the first client's config and link", t => {
+  const { run, cc, cx } = client(t);
+  const agents = join(cx, "AGENTS.md");
+  put(join(cc, "skills"), "not a directory");
+  for (const existing of [false, true]) {
+    if (existing) put(agents, "user rule");
+    assert.equal(run("install", "--agent", "all").status, 1);
+    assert.equal(existsSync(agents), existing);
+    if (existing) assert.equal(text(agents), "user rule");
+    assert.ok(!existsSync(join(cx, "skills/grill-by-jev")));
+    assert.equal(text(join(cc, "skills")), "not a directory");
+  }
+});
+
+test("uninstall rolls back config and links if two client paths alias one managed link", t => {
+  const { ok, run, cc, cx } = client(t);
+  ok("install", "--agent", "codex");
+  mkdirSync(cc);
+  symlinkSync(join(cx, "skills"), join(cc, "skills"), "dir");
+  ok("install", "--agent", "claude");
+  const configs = [join(cx, "AGENTS.md"), join(cc, "settings.json")];
+  const original = configs.map(text);
+  const result = run("uninstall", "--agent", "all");
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /ENOENT/);
+  assert.deepEqual(configs.map(text), original);
+  assert.equal(realpathSync(join(cx, "skills/grill-by-jev")), source);
+});
+
+test("install rolls back the first new config if a shared directory makes the second link collide", t => {
+  const { run, cc, cx } = client(t);
+  mkdirSync(join(cx, "skills"), { recursive: true });
+  mkdirSync(cc);
+  symlinkSync(join(cx, "skills"), join(cc, "skills"), "dir");
+  const result = run("install", "--agent", "all");
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /EEXIST/);
+  assert.ok(!existsSync(join(cx, "AGENTS.md")));
+  assert.ok(!existsSync(join(cc, "settings.json")));
+  assert.ok(!existsSync(join(cx, "skills/grill-by-jev")));
+});
+
+test("project setup preserves an intervening edit and never falls back to a global config", t => {
+  const { cwd, env, cc, cx } = client(t);
+  const project = join(cwd, "app");
+  const shared = join(project, ".agents/skills/grill-by-jev");
+  const claude = join(project, ".claude/skills/grill-by-jev");
+  const config = join(project, "AGENTS.md");
+  cpSync(source, shared, { recursive: true });
+  mkdirSync(dirname(claude), { recursive: true });
+  symlinkSync(shared, claude, "dir");
+  put(config, "original\n");
+  // Simulate the skill resolving into a project-owned installation, then an editor
+  // saving after planning but before setup writes. Only the child sees these hooks.
+  const hooks = join(cwd, "editor.mjs");
+  put(hooks, `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const { realpathSync, readFileSync } = fs;
+    const { SOURCE, INSTALLATION, CONFIG } = process.env;
+    fs.realpathSync = (file, ...args) => file === SOURCE ? INSTALLATION : realpathSync(file, ...args);
+    let edit = true;
+    fs.readFileSync = (file, ...args) => {
+      const content = readFileSync(file, ...args);
+      if (edit && file === CONFIG) {
+        edit = false;
+        fs.writeFileSync(file, "intervening edit\\n");
+      }
+      return content;
+    };
+    syncBuiltinESMExports();
+  `);
+  const run = (...args) => spawnSync(process.execPath, ["--import", hooks, join(source, "scripts/setup.mjs"), ...args],
+    { cwd: project, encoding: "utf8", env: { ...env, SOURCE: source, INSTALLATION: shared, CONFIG: config } });
+  const result = run("install", "--agent", "all");
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /配置已变化/);
+  assert.equal(text(config), "intervening edit\n");
+  assert.ok(!existsSync(join(project, ".claude/settings.local.json")));
+  assert.ok(!existsSync(cx) && !existsSync(cc));
+  env.HOME = project;
+  assert.match(run("install", "--agent", "claude").stderr, /未找到/);
+  assert.equal(text(config), "intervening edit\n");
 });

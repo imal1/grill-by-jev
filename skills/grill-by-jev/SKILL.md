@@ -57,11 +57,15 @@ node "<技能目录>/scripts/grill.ts" doctor
 
 ```bash
 node "<技能目录>/scripts/grill.ts" init <<'JSON'
-{"topic": "一句话的话题名", "brief": "用户提出这件事时的原话，逐字"}
+{"topic": "个人记账", "brief": "给我做个记账工具，一分钱都不想花在第三方服务上。"}
 JSON
 ```
 
-核对返回的 `decision` 与自检时一致。后续命令只使用本次编号，不再传 `--model`。保存返回的 `session`，下文 `GRILL add` 等命令代表 `node "<技能目录>/scripts/grill.ts" add --session "<本次 session>"`，每条命令都带本次编号。同一次 grill 的多轮对话沿用该编号，每次新发起的 grill 都从 `init` 开始。确认后自动清理，用户取消用 `GRILL cancel`。仅当用户主动要求保留文件时，用指定的 `--file <路径>` 代替临时会话参数，包括 `init`。
+把示例换成实际话题和用户逐字原话。核对返回的 `decision` 与自检时一致。保存返回的 `session`，后续命令只带本次编号，不再传 `--model`。下文 `GRILL add` 代表 `node "<技能目录>/scripts/grill.ts" add --session "<本次 session>"`。
+
+新 grill 才运行 `init`。中断后先用原编号运行 `GRILL status`。有 `review` 就恢复这份复核，有 `confirmation` 就恢复这份最终清单，其他情况运行 `GRILL next`。不要重放回答、重新评分或凭相同数量认定是同一批。找不到原树时说明缺失，旧确认不能应用到重建的树。
+
+自动会话保存在用户状态目录，确认后清理，用户取消用 `GRILL cancel`。仅当用户主动要求保留文件时，所有命令（包括 `init`）改用指定的 `--file <路径>`。
 
 ### 2. 记下用户已经说过的话
 
@@ -73,7 +77,9 @@ GRILL given <<'JSON'
 JSON
 ```
 
-`decision` 只复述用户说了的内容，不要引申。
+`given` 只记录用户主动提出的新约束。已答的 Q、已代定的 D、已有的 G 都沿用原编号。用户选了某题或补充原决定时不要再建一条 G，也不要去掉题号把“是”记成已知条件。
+
+`decision` 只复述用户说过的内容。自行查到的文件、截图位置等事实需要保留时另写在 `context`，例如“截图中红框在时钟左侧”。不要把它拼进用户原话或决定。
 
 ### 3. 画树
 
@@ -83,14 +89,15 @@ JSON
 GRILL add <<'JSON'
 {"nodes": [
   {"id": "storage", "title": "数据存放", "question": "账目存在本机的一个 SQLite 文件里，可以吗？", "recommendation": "存本机 SQLite 文件", "depends_on": []},
-  {"id": "export", "title": "导出格式", "question": "导出用 CSV，可以吗？", "recommendation": "CSV", "depends_on": ["storage"]}
+  {"id": "export", "title": "导出格式", "question": "导出用哪种格式？", "options": {"a": "导出 CSV 文件", "b": "导出 JSON 文件"}, "recommendation": "a", "reason": "可直接用表格软件打开", "depends_on": ["storage"]}
 ]}
 JSON
 ```
 
-- `question` 的措辞要让用户答"是"就等于接受 `recommendation`。有多个选项时列成 (a)(b)(c)。
+- 一题只问一个能独立改变的行为。比如“遇到超大文本是否弹窗”和“如何处理二进制文件”拆成两题，允许用户分别决定。
+- 单一建议用完整行为写 `recommendation`。多选一用 `options` 写出各项完整行为，`recommendation` 只填推荐键。理由单独放在 `reason`，不能把行为只写在题干或理由里。旧题没有 `options` 时保留原题，用户用字母选项回答就把对应的完整行为写进 `decision`。
 - `depends_on` 写"答案会改变这道题"的那些前置决定。写对它，frontier 才算得对。
-- 一道题只问一个决定。
+- 仅给可逆的次要偏好（如悬停提示）加 `"preference": true`。标记后即便评分超过代定阈值也要等用户明确选择。费用、隐私、数据保护、硬约束、不可逆操作和影响后续决定的选择都不加。
 
 ### 4. 取一轮并展示
 
@@ -125,7 +132,9 @@ GRILL next
 
 - 编号用脚本给的 `label`，不要自己重排。
 - `adopted` 的模型名取自每项的 `jev.model`。`basis` 是 `implied` 时写"你的话已隐含"和 `jev.implied`；是 `low_stakes` 时写"低风险易改"和 `jev.low_stakes`。
-- 带 `reconfirm: true` 的题是结束前被模型拦回来的。说明记录里看不出这是用户自己的决定，请用户用一句话明确确认。
+- 选项用完整行为作标签，单列推荐和理由。表单不预选肯定答案，提供“暂不决定”和逐题补充的入口。用户可只回答一部分。
+- 只把 `preferences` 里的项集中展示一次，列出编号、完整建议、模型名和低风险分数。它们仍属于 `ask`，等待用户明确选择，未选保留。不要重复列题或把它们计入 `adopted`。模型不可用时逐项问。
+- 带 `reconfirm: true` 的项只展示 `recorded_decision`，让用户确认或改动当前决定。`original_recommendation` 只用于查历史，不能写回。复核清单使用 `review.items`，同一项只问一次。
 - `ask` 里上一轮没答的题会再次出现，照常展示。
 - `possible_tensions` 是模型不太确定的潜在冲突，不必展示；你自己判断是否值得加一道题。
 - 没有待答题和矛盾且 `frontier_empty` 时直接到第 7 步，代定随清单一并确认。
@@ -134,25 +143,33 @@ GRILL next
 
 ```bash
 GRILL answer <<'JSON'
-{"reply": "用户这条回复的全文，逐字",
+{"reply": "3是\n4 不，要支持美元和人民币\nQ2 还要保留表头\nD2 改成 ledger\nC1 保留零花费，汇率改为手动输入",
  "answers": [
    {"label": "Q3", "accept": true, "quote": "3是"},
    {"label": "Q4", "decision": "支持美元和人民币", "quote": "4 不，要支持美元和人民币"}
  ],
+ "supplements": [{"label": "Q2", "decision": "保留表头", "quote": "Q2 还要保留表头"}],
  "overturn": [{"label": "D2", "decision": "叫 ledger", "quote": "D2 改成 ledger"}],
- "conflicts": [{"label": "C1", "resolution": "保留零花费，汇率改为手动输入", "quote": "那就不花钱"}]}
+ "conflicts": [{"label": "C1", "resolution": "保留零花费，汇率改为手动输入", "quote": "C1 保留零花费，汇率改为手动输入"}]}
 JSON
 ```
 
-- 接受推荐用 `"accept": true`；用户给了别的答案就写 `decision`，只写用户说了的。
+- `reply` 用本条用户消息全文。每条 `quote` 保留原题号。编号与内容不符、一个引用可能指向多题时，先澄清，禁止裁掉编号或猜测归属。
+- 接受推荐用 `"accept": true`。明确选择了某项用 `"option": "b"`，脚本按 `options` 保存完整行为。用户另答用 `decision`。三者每项只填一个。
 - “其他按你的来”只对本轮剩余的 Q 题逐条记 `accept`，`quote` 都用这句话。已代定的 D 项保留原有来源。
-- 用户没答的题不要记，它会留到下一轮。
+- 未答、跳过、空备注、占位符和未勾选的项都不记录。全部跳过时不要调用 `answer`。部分复核仅为逐项明确同意的编号填 `accept`，用户修改复核项时用同一题的 `decision`。
 - 用户不是在回答而是在反问或要解释：先回答他，不要记录。
-- 用户推翻了一条代决定、改了主意，或裁决矛盾时改了某个决定：用 `overturn`。
+- 既有决定仍有效时，用 `supplements` 只写增量。改口或推翻代定用 `overturn`，写完整的新决定。例如从“首次提示”改成“每次提示”，直接替换原项。不要保留两条生效规则。
 - 回复里顺带出现了新的约束或要求：另外用 `given` 记下来。
 - 输出里 `built_on_an_overturned_decision` 列出的决定点建立在刚被推翻的决定之上，逐个看是否要 `revise` 或 `drop`。
 
 记录之后脚本会让模型检查新决定和已有决定之间有没有矛盾；有的话会出现在下一次 `next` 的 `conflicts` 里。
+
+#### 在 Paseo 里提交复核和最终清单
+
+- 展示和发送必须来自同一个已加载的对象。复核用 `review.items` 和 `review.reply`，最终清单用 `confirmation.decisions_markdown` 和 `confirmation.reply`。核对编号、版本和正文完整，正文与提交文本里的清单一致才提供确认按钮。按钮发送对应的完整 `reply`，禁止写死“确认全部共识”或只发送编号。
+- 加载中、加载失败、正文为空或不一致时，不显示提交控件。重新取 `status`，必要时把完整清单直接写进消息，等用户用文字逐项或整体确认。不要把依赖外部文件的 Checklist 和独立备注框放在同一提交表单里。
+- 整批复核仅当用户实际发回完整的 `review.reply` 才向 `answer` 传 `{"reply": "用户实际发回的完整文本"}`，不附加其他字段。部分复核用上一节的逐项方式。严禁代用户构造、补全或替换确认文本。
 
 ### 6. 重塑树，回到第 4 步
 
@@ -176,17 +193,17 @@ GRILL close
 ```
 
 - `closed: false` 表示模型发现待确认事项。原因是有矛盾，或有决定看不出用户原话的支撑。回到第 4 步，`next` 会把它们带回来。这种拦截最多发生 2 次，之后改为在 `warnings` 里提示。
-- `closed: true`：把 `decisions_markdown` 原样展示给用户（有 `warnings` 也一并说明），问这份清单是不是双方的共识。
+- `closed: true` 时把 `confirmation.decisions_markdown` 原样展示给用户（有 `warnings` 也一并说明），问这份清单是不是双方的共识。否定、反问、有保留或提出修改都不能当作确认。
 
 **用户确认之前不要据此行动。** 用户确认后：
 
 ```bash
 GRILL confirm <<'JSON'
-{"reply": "用户的确认原话", "quote": "确认"}
+{"reply": "确认，开工吧", "quote": "确认"}
 JSON
 ```
 
-用户看了清单要改：用 `answer` 的 `overturn` 记录，再 `next`、`close` 一遍。
+上例是纯文字确认。按钮确认保留完整的 `confirmation.reply` 和其中的肯定原话。确认被拒绝时先核对 `status` 并澄清。用户要改时用 `answer` 的 `overturn` 记录，再 `next`、`close` 一遍，重新展示新清单。
 
 `grill-with-docs` 按本机 `domain-modeling` 维护术语和 ADR，未确认的代定不得写成已定事实。`grill-me` 不落项目文档。把 `confirm` 返回的 `decisions_markdown` 留在本次对话中供用户后续调用 `to-spec`、`to-tickets` 等复用。确认决策清单不代表授权发布或实施。
 
