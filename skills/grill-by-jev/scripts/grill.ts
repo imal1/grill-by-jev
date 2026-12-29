@@ -9,7 +9,8 @@
  * script writes the "auto" status, and only after a model result.
  *
  * Usage: node grill.ts init < payload.json, then <command> --session <returned id>.
- * An explicit --file opts into a persistent tree instead.
+ * Automatic sessions survive restarts and are removed on confirm or cancel.
+ * An explicit --file retains the tree even after confirmation.
  * Every command prints one JSON object on stdout. Errors go to stderr, exit 1.
  */
 import { spawnSync } from "node:child_process";
@@ -17,8 +18,8 @@ import { randomUUID } from "node:crypto";
 import {
   existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { isatty } from "node:tty";
 import { fileURLToPath } from "node:url";
 import { modelInfo, realJudge, selectDecision, type Decision } from "./decision.ts";
@@ -31,6 +32,7 @@ export interface Triage {
   implied: number;
   low_stakes: number;
   protected: number;
+  groupable?: boolean;
   basis: "implied" | "low_stakes" | null;
   reason: string;
   model: string;
@@ -41,6 +43,11 @@ export interface TreeNode {
   title: string;
   question: string;
   recommendation: string;
+  options?: Record<string, string>;
+  reason?: string;
+  preference?: boolean;
+  context?: string;
+  supporting_quotes?: string[];
   depends_on: string[];
   status: Status;
   /** How it was shown to the user: Q3 for a question, D2 for an adopted answer. */
@@ -60,7 +67,7 @@ export interface TreeNode {
   reconfirmed?: boolean;
   /** Something the user stated unprompted, recorded straight from their words. */
   given?: boolean;
-  history: { at: string; event: string; detail?: string }[];
+  history: { at: string; event: string; detail?: string; quote?: string; reply_index?: number }[];
 }
 
 export interface Conflict {
@@ -70,7 +77,7 @@ export interface Conflict {
   b: string;
   p: number;
   key: string;
-  status: "open" | "resolved";
+  status: "open" | "resolved" | "superseded";
   resolution?: string;
   quote?: string;
   reply_index?: number;
@@ -93,6 +100,9 @@ export interface Tree {
   nodes: Record<string, TreeNode>;
   conflicts: Conflict[];
   end_vetoes: number;
+  review_id?: string;
+  confirmation_id?: string;
+  final_check?: { warnings: string[]; jev: JevNote };
   log: Record<string, unknown>[];
 }
 
@@ -117,6 +127,7 @@ export class GrillError extends Error {}
 export const MAX_END_VETOES = 2;
 const NODES_PER_TRIAGE_REQUEST = 12;
 const PAIRS_PER_CONFLICT_REQUEST = 40;
+const MIN_PREFERENCE_SCORE = 0.8;
 
 // ---------------------------------------------------------------- tree helpers
 
@@ -144,6 +155,12 @@ const isDecided = (node: TreeNode): boolean => node.status === "user" || node.st
 
 function note(node: TreeNode, event: string, detail?: string): void {
   node.history.push(detail === undefined ? { at: now(), event } : { at: now(), event, detail });
+}
+
+function invalidateConfirmation(tree: Tree) {
+  tree.phase = "grilling";
+  delete tree.confirmation_id;
+  delete tree.final_check;
 }
 
 function requireNode(tree: Tree, ref: string): TreeNode {
@@ -290,7 +307,7 @@ async function triageNodes(
     const candidates: Record<string, unknown> = {};
     let questions: Record<string, unknown> = {};
     for (const node of batch) {
-      candidates[node.id] = { question: node.question, recommended_answer: node.recommendation };
+      candidates[node.id] = { question: node.question, recommended_answer: node.recommendation, options: node.options };
       questions = { ...questions, ...triageQuestions(node.id) };
     }
     const state = {
@@ -319,6 +336,8 @@ async function triageNodes(
         implied: round2(scores.implied),
         low_stakes: round2(scores.low_stakes),
         protected: round2(scores.protected),
+        groupable: node.preference === true && scores.protected >= 0 && scores.protected <= 1 - judge.thresholds.auto &&
+          scores.low_stakes >= MIN_PREFERENCE_SCORE && scores.low_stakes <= 1 && scores.implied >= 0 && scores.implied <= 1,
         basis: verdict.adopt ? verdict.basis : null,
         reason: verdict.reason,
         model: result.model,
@@ -438,12 +457,13 @@ async function checkSupport(tree: Tree, judge: Judge): Promise<TreeNode[]> {
     const questions: Record<string, unknown> = {};
     for (const node of batch) {
       const said = tree.statements[node.reply_index ?? -1]?.text ?? node.quote ?? "";
+      const earlier = node.supporting_quotes;
       if (node.given) {
-        items[node.id] = { user_statement: said, recorded_decision: node.decision ?? "" };
+        items[node.id] = { user_statement: said, earlier_evidence: earlier, recorded_decision: node.decision ?? "" };
         questions[node.id] = {
           type: "noul",
           instructions:
-            `In \`items.${node.id}\`, does \`user_statement\` itself say what \`recorded_decision\` says, ` +
+            `In \`items.${node.id}\`, do user_statement and any earlier_evidence support recorded_decision, ` +
             `without the record adding anything the user did not say?`,
           criteria: {
             true: "The record restates something the user said.",
@@ -455,6 +475,8 @@ async function checkSupport(tree: Tree, judge: Judge): Promise<TreeNode[]> {
       items[node.id] = {
         question_label: node.label ?? node.id,
         question_shown: `${node.title}: ${node.question}`,
+        options_shown: node.options,
+        earlier_evidence: earlier,
         recommended_answer_shown: node.recommendation,
         user_reply: said,
         part_of_reply_cited: node.quote ?? "",
@@ -466,7 +488,8 @@ async function checkSupport(tree: Tree, judge: Judge): Promise<TreeNode[]> {
           `The user was shown a numbered list of questions, each with a recommended answer, and told that ` +
           `answering yes to a number accepts that question's recommended answer. In \`items.${node.id}\`, ` +
           `\`part_of_reply_cited\` is the part of \`user_reply\` that is claimed to settle question ` +
-          `\`question_label\`. Is \`recorded_decision\` what the user actually decided for that question?`,
+          `\`question_label\`. Include earlier_evidence for supplements and match choices against options_shown. ` +
+          `Is \`recorded_decision\` what the user actually decided for that question?`,
         criteria: {
           true: {
             what:
@@ -498,7 +521,7 @@ async function checkSupport(tree: Tree, judge: Judge): Promise<TreeNode[]> {
     });
     for (const node of batch) {
       const p = result.answers[node.id]?.noul;
-      if (typeof p === "number" && !Number.isNaN(p)) node.support = { p: round2(p), rev: node.rev };
+      if (typeof p === "number" && !Number.isNaN(p)) node.support = { p, rev: node.rev };
     }
   }
   return Object.values(tree.nodes).filter(
@@ -532,6 +555,38 @@ function jevFailure(tree: Tree, op: string, error: unknown): JevNote {
   return { ok: false, error: message, notice: FALLBACK_NOTICE };
 }
 
+function choices(options: unknown, recommendation: string) {
+  if (!options || typeof options !== "object" || Array.isArray(options) ||
+      Object.keys(options).length < 2 || !Object.hasOwn(options, recommendation) ||
+      Object.entries(options).some(([key, value]) => !/^[a-z]$/.test(key) || typeof value !== "string" || !value.trim())) {
+    throw new GrillError("Use options {a: ..., b: ...} and a matching recommendation key.");
+  }
+  const values = Object.fromEntries(Object.entries(options as Record<string, string>).map(([key, value]) => [key, value.trim()]));
+  return { options: values, recommendation: values[recommendation]! };
+}
+
+// Earlier skills put "(a) ... (b) ..." inside the prompt and "选 a。理由"
+// in the recommendation. Only expand an unambiguous choice on an open question.
+function expandLegacyChoice(node: TreeNode) {
+  if (node.options || node.reconfirm || isSettled(node)) return;
+  const selected = /^选(?:择)?\s*([a-z])(?:[。.:：]\s*(.*))?$/i.exec(node.recommendation);
+  if (!selected) return;
+  const parts = node.question.split(/[（(]([a-z])[）)]/i);
+  if (parts.length < 5) return;
+  const options: Record<string, string> = {};
+  for (let i = 1; i < parts.length; i += 2) {
+    const key = parts[i]!.toLowerCase();
+    const value = parts[i + 1]!.trim();
+    if (!value || options[key]) return;
+    options[key] = value;
+  }
+  const behavior = options[selected[1]!.toLowerCase()];
+  if (!behavior) return;
+  node.options = options;
+  node.recommendation = behavior;
+  if (selected[2]) node.reason ??= selected[2];
+}
+
 export function cmdAdd(tree: Tree, payload: { nodes?: unknown }): Out {
   if (tree.phase === "confirmed") throw new GrillError("This session is already confirmed.");
   if (!Array.isArray(payload.nodes) || payload.nodes.length === 0) {
@@ -556,11 +611,14 @@ export function cmdAdd(tree: Tree, payload: { nodes?: unknown }): Out {
     }
     if (tree.nodes[id]) throw new GrillError(`Decision point "${id}" already exists; use revise to change it.`);
     const dependsOn = Array.isArray(raw.depends_on) ? (raw.depends_on as unknown[]).map(String) : [];
+    const recommendation = (raw.recommendation as string).trim();
     tree.nodes[id] = {
       id,
       title: (raw.title as string).trim(),
       question: (raw.question as string).trim(),
-      recommendation: (raw.recommendation as string).trim(),
+      ...(raw.options === undefined ? { recommendation } : choices(raw.options, recommendation)),
+      ...(typeof raw.reason === "string" && { reason: raw.reason.trim() }),
+      ...(raw.preference === true && { preference: true }),
       depends_on: dependsOn,
       status: "open",
       rev: 0,
@@ -574,7 +632,7 @@ export function cmdAdd(tree: Tree, payload: { nodes?: unknown }): Out {
     }
   }
   assertNoCycle(tree);
-  if (tree.phase === "awaiting_confirmation") tree.phase = "grilling";
+  invalidateConfirmation(tree);
   return { added, open: Object.values(tree.nodes).filter((node) => node.status === "open").length };
 }
 
@@ -583,22 +641,34 @@ export function cmdGiven(tree: Tree, payload: { givens?: unknown }): Out {
   if (!Array.isArray(payload.givens) || payload.givens.length === 0) {
     throw new GrillError('given expects {"givens":[{"title","decision","quote"}]}.');
   }
-  const planned: { title: string; decision: string; quote: string; index: number }[] = [];
+  const planned: { title: string; decision: string; quote: string; index: number; context?: string }[] = [];
   for (const raw of payload.givens as Record<string, unknown>[]) {
     const title = typeof raw.title === "string" ? raw.title.trim() : "";
     const decision = typeof raw.decision === "string" ? raw.decision.trim() : "";
     const quote = typeof raw.quote === "string" ? raw.quote : "";
     if (title === "" || decision === "") throw new GrillError('Every given needs a "title" and a "decision".');
-    const index = tree.statements.findIndex((statement) => quoteIsVerbatim(statement.text, quote));
+    const index = tree.statements.findLastIndex((statement) => quoteIsVerbatim(statement.text, quote));
     if (index === -1) {
       throw new GrillError(
         `"${title}": "quote" must be copied word for word from something the user said. Got ${JSON.stringify(quote)}.`,
       );
     }
-    planned.push({ title, decision, quote: squash(quote), index });
+    const excerpt = squash(quote);
+    const duplicate = Object.values(tree.nodes).some(n => n.decision === decision ||
+      (n.reply_index === index && n.quote?.includes(excerpt))) ||
+      planned.some(n => n.quote === excerpt || n.decision === decision);
+    const numbered = tree.statements[index]!.text.split(/\r?\n|[，,。；;]\s*(?=补充|另外|还要)/).some(line =>
+      /^\s*[QGD]\d+/i.test(line) && quoteIsVerbatim(line, excerpt));
+    if (duplicate || numbered || placeholder.test(excerpt)) {
+      throw new GrillError("Already answered or numbered. Use the original decision, supplements or overturn.");
+    }
+    const id = "g" + (tree.counters.g + planned.length + 1);
+    if (tree.nodes[id]) throw new GrillError("Given id is already in use: " + id);
+    planned.push({ title, decision, quote: excerpt, index,
+      ...(typeof raw.context === "string" && { context: raw.context.trim() }) });
   }
   const recorded: Out[] = [];
-  for (const { title, decision, quote, index } of planned) {
+  for (const { title, decision, quote, index, context } of planned) {
     tree.counters.g += 1;
     const id = `g${tree.counters.g}`;
     tree.nodes[id] = {
@@ -615,20 +685,30 @@ export function cmdGiven(tree: Tree, payload: { givens?: unknown }): Out {
       reply_index: index,
       rev: 1,
       given: true,
-      history: [{ at: now(), event: "stated by user", detail: decision }],
+      context,
+      history: [{ at: now(), event: "stated by user", detail: decision, quote, reply_index: index }],
     };
     recorded.push({ label: `G${tree.counters.g}`, id, decision });
   }
-  if (tree.phase === "awaiting_confirmation") tree.phase = "grilling";
+  invalidateConfirmation(tree);
   return { recorded };
 }
 
 export function cmdRevise(tree: Tree, payload: Record<string, unknown>): Out {
+  if (tree.phase === "confirmed") throw new GrillError("This session is already confirmed.");
   const node = requireNode(tree, String(payload.id ?? ""));
-  if (isDecided(node)) {
+  if (isDecided(node) || node.reconfirm) {
     throw new GrillError(`"${node.id}" is already decided. Only the user can change it: record that with answer/overturn.`);
   }
-  for (const field of ["title", "question", "recommendation"] as const) {
+  if (payload.options !== undefined) {
+    Object.assign(node, choices(payload.options, String(payload.recommendation)));
+  } else if (typeof payload.recommendation === "string" && payload.recommendation.trim()) {
+    node.recommendation = payload.recommendation.trim();
+    delete node.options;
+  }
+  if (typeof payload.reason === "string") node.reason = payload.reason.trim();
+  if (typeof payload.preference === "boolean") node.preference = payload.preference;
+  for (const field of ["title", "question"] as const) {
     const value = payload[field];
     if (typeof value === "string" && value.trim() !== "") node[field] = value.trim();
   }
@@ -640,6 +720,7 @@ export function cmdRevise(tree: Tree, payload: Record<string, unknown>): Out {
     assertNoCycle(tree);
   }
   node.status = "open";
+  invalidateConfirmation(tree);
   delete node.label;
   delete node.triage;
   note(node, "revised", typeof payload.reason === "string" ? payload.reason : undefined);
@@ -647,22 +728,41 @@ export function cmdRevise(tree: Tree, payload: Record<string, unknown>): Out {
 }
 
 export function cmdDrop(tree: Tree, payload: Record<string, unknown>): Out {
+  if (tree.phase === "confirmed") throw new GrillError("This session is already confirmed.");
   const ids = Array.isArray(payload.ids) ? (payload.ids as unknown[]).map(String) : [];
   const reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
   if (ids.length === 0 || reason === "") throw new GrillError('drop expects {"ids":[...],"reason":"..."}.');
   const dropped: string[] = [];
   for (const ref of ids) {
     const node = requireNode(tree, ref);
-    if (isDecided(node)) throw new GrillError(`"${node.id}" is already decided and cannot be dropped.`);
+    if (isDecided(node) || node.reconfirm) throw new GrillError(`"${node.id}" is already decided and cannot be dropped.`);
     node.status = "dropped";
     note(node, "dropped", reason);
     dropped.push(node.id);
   }
+  invalidateConfirmation(tree);
   return { dropped };
+}
+
+// A form submits the exact list it rendered. Never infer a selection from a blank notes field.
+function pendingReview(tree: Tree) {
+  const items = Object.values(tree.nodes).filter(n => n.reconfirm)
+    .map(n => ({ label: n.label, title: n.title, decision: n.decision }));
+  if (!items.length) return;
+  const id = tree.review_id ??= randomUUID();
+  const text = items.map(x => x.label + " " + x.title + " · " + x.decision).join("\n");
+  return { id, items, reply: "确认复核 [" + id + "]\n" + text };
+}
+
+function confirmation(tree: Tree) {
+  const id = tree.confirmation_id ??= randomUUID();
+  const text = exportMarkdown(tree);
+  return { id, decisions_markdown: text, reply: "确认全部共识 [" + id + "]\n" + text };
 }
 
 export async function cmdNext(tree: Tree, getJudge: JudgeSource): Promise<Out> {
   if (tree.phase === "confirmed") throw new GrillError("This session is already confirmed.");
+  for (const node of Object.values(tree.nodes)) expandLegacyChoice(node);
   const carried = Object.values(tree.nodes).filter((node) => node.status === "asked");
   const asked: TreeNode[] = [];
   const adopted: TreeNode[] = [];
@@ -717,18 +817,24 @@ export async function cmdNext(tree: Tree, getJudge: JudgeSource): Promise<Out> {
   }
   const waiting = Object.values(tree.nodes).filter((node) => node.status === "open");
   const toAsk = [...carried, ...asked];
+  const preferences = toAsk.filter(n => n.triage?.groupable && !n.reconfirm &&
+    !Object.values(tree.nodes).some(other => other.depends_on.includes(n.id)));
   const done = toAsk.length === 0 && openConflicts.length === 0 && waiting.length === 0;
-  if (!done && tree.phase === "awaiting_confirmation") tree.phase = "grilling";
+  if (!done && tree.phase === "awaiting_confirmation") invalidateConfirmation(tree);
 
   return {
     round: tree.round,
+    review: pendingReview(tree),
+    preferences: preferences.map(n => ({ label: n.label, title: n.title, recommendation: n.recommendation,
+      model: n.triage!.model, low_stakes: n.triage!.low_stakes })),
     ask: toAsk.map((node) => ({
       label: node.label,
       id: node.id,
       title: node.title,
       question: node.question,
-      recommendation: node.recommendation,
-      ...(node.reconfirm ? { reconfirm: true } : {}),
+      recommendation: node.reconfirm ? node.decision : node.recommendation,
+      ...(node.reconfirm ? { reconfirm: true, recorded_decision: node.decision, original_recommendation: node.recommendation }
+        : { options: node.options, reason: node.reason }),
       ...(node.triage ? { jev: node.triage } : {}),
     })),
     adopted: adopted.map((node) => ({
@@ -754,24 +860,58 @@ interface AnswerItem {
   label?: string;
   id?: string;
   accept?: boolean;
+  option?: string;
   decision?: string;
   resolution?: string;
   quote?: string;
 }
 
+const placeholder = /^(?:.*[:：]\s*|[QDG]\d+\s*)?(?:[-—–…]+|暂不决定|暂不回答|跳过|skip)$/i;
+const approval = /^(?:我?确认(?:全部共识|以上决定|无误|按推荐|全部)?|全部确认|同意|通过|是|ok|yes|confirm(?:ed)?|i confirm|approved)(?:[，,]\s*开工吧)?[。.!！]?$/i;
+const labelPrefix = /^(?:[QDG]?\d+\s*[,，、和]\s*)*[QDG]?\d+/i;
+
+// Check the surrounding reply as well as the excerpt. Quoting only the words after
+// a mismatching Q number must not silently move an answer to a different node.
+function checkAttribution(tree: Tree, node: TreeNode, reply: string, quote: string) {
+  // A single line can contain several answers ("1是 2是"). Keep the closest
+  // marker, including a number just before the quoted words.
+  const text = squash(reply);
+  const markers = [...text.matchAll(/(?:^|[\s，,。;；])((?:[QDG]?\d+\s*[,，、和]\s*)*[QDG]?\d+)/gi)];
+  for (let i = text.indexOf(quote); i !== -1; i = text.indexOf(quote, i + quote.length)) {
+    const head = markers.findLast(m => m.index <= i)?.[1];
+    if (!head) continue;
+    const numbers = head.toUpperCase().split(/\s*[,，、和]\s*/);
+    const labels = numbers.map(s => /^\d/.test(s) ? "Q" + s : s);
+    if (labels.includes(node.label!)) continue;
+    const mismatch = labels.find((l, j) => l === numbers[j] || Object.values(tree.nodes).some(n => n.label === l));
+    if (mismatch) throw new GrillError(node.label + ": the quote answers " + mismatch + ", not " + node.label + ".");
+  }
+}
+
 export async function cmdAnswer(
   tree: Tree,
-  payload: { reply?: unknown; answers?: unknown; overturn?: unknown; conflicts?: unknown },
+  payload: { reply?: unknown; answers?: unknown; overturn?: unknown; supplements?: unknown; conflicts?: unknown },
   getJudge: JudgeSource,
 ): Promise<Out> {
   if (tree.phase === "confirmed") throw new GrillError("This session is already confirmed.");
   const reply = typeof payload.reply === "string" ? payload.reply : "";
   if (reply.trim() === "") throw new GrillError('answer needs "reply": the user\'s message, word for word.');
-  const answers = (Array.isArray(payload.answers) ? payload.answers : []) as AnswerItem[];
+  if (reply.split(/\r?\n/).every(line => !line.trim() || placeholder.test(line.trim()))) {
+    throw new GrillError("An empty or skipped form is not an answer.");
+  }
+  const batch = reply.startsWith("确认复核 [");
+  const review = batch && tree.review_id ? pendingReview(tree) : undefined;
+  if (batch && (reply !== review?.reply || payload.answers || payload.overturn || payload.supplements || payload.conflicts)) {
+    throw new GrillError("Incomplete or stale review. Show the current list from next again.");
+  }
+  const answers: AnswerItem[] = review
+    ? review.items.map(({ label }) => ({ label, accept: true, quote: "确认复核" }))
+    : Array.isArray(payload.answers) ? payload.answers : [];
+  const supplements = (Array.isArray(payload.supplements) ? payload.supplements : []) as AnswerItem[];
   const overturn = (Array.isArray(payload.overturn) ? payload.overturn : []) as AnswerItem[];
   const resolutions = (Array.isArray(payload.conflicts) ? payload.conflicts : []) as AnswerItem[];
-  if (answers.length + overturn.length + resolutions.length === 0) {
-    throw new GrillError("answer needs at least one entry in answers, overturn or conflicts.");
+  if (answers.length + overturn.length + supplements.length + resolutions.length === 0) {
+    throw new GrillError("answer needs at least one entry in answers, supplements, overturn or conflicts.");
   }
 
   // Validate everything before touching the tree, so a bad entry records nothing.
@@ -782,15 +922,35 @@ export async function cmdAnswer(
         `${what}: "quote" must be copied word for word from the user's reply. Got ${JSON.stringify(quote)}.`,
       );
     }
+    if (placeholder.test(quote.trim()) ||
+        reply.split(/\r?\n/).some(line => placeholder.test(line.trim()) && quoteIsVerbatim(line, quote))) {
+      throw new GrillError("An empty or skipped field is not an answer.");
+    }
     return squash(quote);
   };
-  const decisionOf = (item: AnswerItem, node: TreeNode, what: string): string => {
-    if (item.accept === true) return node.recommendation;
+  const decisionOf = (item: AnswerItem, node: TreeNode, what: string, quote: string): string => {
+    if ([item.accept === true, item.option !== undefined, item.decision !== undefined].filter(Boolean).length > 1) {
+      throw new GrillError("Give only one of accept, option or decision for " + what);
+    }
+    const value = quote.replace(labelPrefix, "").replace(/^\s*[:：]?\s*/, "");
+    const pick = /^(?:选(?:择)?\s*)?([a-z])(?:[。.）)、:：]|$)/i.exec(value)?.[1]?.toLowerCase();
+    if (pick && node.options && (item.accept ? node.options[pick] !== node.recommendation : pick !== item.option)) {
+      throw new GrillError("The quoted choice does not match the recorded option for " + what);
+    }
+    if (item.accept === true) {
+      if (/(?:否|\bno|不确认|不同意|取消)[。.!！]?$/i.test(value)) throw new GrillError("The user declined.");
+      return node.reconfirm ? node.decision! : node.recommendation;
+    }
+    if (item.option !== undefined) {
+      if (!node.options || !Object.hasOwn(node.options, item.option)) throw new GrillError("Unknown option for " + what);
+      if (!pick && !quote.includes(node.options[item.option]!)) throw new GrillError("The chosen option must appear in the quote.");
+      return node.options[item.option]!;
+    }
     if (typeof item.decision === "string" && item.decision.trim() !== "") return item.decision.trim();
     throw new GrillError(`${what}: give either "accept": true or a "decision".`);
   };
 
-  const planned: { node: TreeNode; decision: string; quote: string; overturned: boolean }[] = [];
+  const planned: { node: TreeNode; decision: string; quote: string; overturned: boolean; supplement?: boolean }[] = [];
   for (const item of answers) {
     const ref = String(item.label ?? item.id ?? "");
     const node = requireNode(tree, ref);
@@ -798,28 +958,29 @@ export async function cmdAnswer(
       throw new GrillError(`${ref} was not asked this round (status: ${node.status}). To change a settled one, use overturn.`);
     }
     const quote = quoteOf(item, ref);
-    // "11是" must not be filed under Q1: a quote that opens with the number of
-    // another question on the table belongs to that question.
-    const leading = /^[Qq]?\s*(\d+)/.exec(quote)?.[1];
-    if (leading !== undefined && node.label !== `Q${Number(leading)}`) {
-      const other = Object.values(tree.nodes).find(
-        (entry) => entry.status === "asked" && entry.label === `Q${Number(leading)}`,
-      );
-      if (other) {
-        throw new GrillError(`${ref}: the quote ${JSON.stringify(quote)} answers ${other.label}, not ${node.label}.`);
-      }
+    if (!batch) checkAttribution(tree, node, reply, quote);
+    const decision = decisionOf(item, node, ref, quote);
+    if (!batch && node.reconfirm && decision === node.decision) {
+      const line = reply.split(/\r?\n/).find(s => squash(s) === quote) ?? reply.trim();
+      const explicit = line.trim().replace(labelPrefix, "").replace(/^\s*[:：]?\s*/, "");
+      if (!approval.test(explicit)) throw new GrillError("Reconfirmation needs an explicit approval of the current decision.");
     }
-    planned.push({ node, decision: decisionOf(item, node, ref), quote, overturned: false });
+    planned.push({ node, decision, quote, overturned: false });
   }
-  for (const item of overturn) {
+  for (const item of [...overturn, ...supplements]) {
     const ref = String(item.label ?? item.id ?? "");
     const node = requireNode(tree, ref);
     if (!isDecided(node)) throw new GrillError(`${ref} is not settled yet, so there is nothing to overturn.`);
     if (typeof item.decision !== "string" || item.decision.trim() === "") {
       throw new GrillError(`${ref}: overturn needs the new "decision".`);
     }
-    planned.push({ node, decision: item.decision.trim(), quote: quoteOf(item, ref), overturned: true });
+    const quote = quoteOf(item, ref);
+    checkAttribution(tree, node, reply, quote);
+    const supplement = supplements.includes(item);
+    const decision = (supplement ? node.decision + " " : "") + item.decision.trim();
+    planned.push({ node, decision, quote, overturned: true, supplement });
   }
+  if (new Set(planned.map(item => item.node)).size !== planned.length) throw new GrillError("Duplicate answer for a decision.");
   const plannedResolutions: { conflict: Conflict; resolution: string; quote: string }[] = [];
   for (const item of resolutions) {
     const ref = String(item.label ?? item.id ?? "");
@@ -835,21 +996,33 @@ export async function cmdAnswer(
   const replyIndex = tree.statements.length - 1;
   const recorded: Out[] = [];
   const revisit = new Set<string>();
-  for (const { node, decision, quote, overturned } of planned) {
+  for (const { node, decision, quote, overturned, supplement } of planned) {
     const previous = node.status === "auto" ? node.triage?.model ?? "jev" : node.status === "user" ? "user" : undefined;
     const changed = node.decision !== decision;
+    const verified = node.reconfirm && !changed;
+    if (node.reconfirm) delete tree.review_id;
+    if (supplement && node.quote) {
+      node.supporting_quotes = [...(node.supporting_quotes ?? []), node.quote];
+    } else if (changed) {
+      delete node.supporting_quotes;
+    }
     node.status = "user";
     node.decision = decision;
-    node.quote = quote;
-    node.reply_index = replyIndex;
-    if (changed) node.rev += 1;
-    if (node.reconfirm) {
-      node.reconfirmed = true;
-      delete node.reconfirm;
+    if (!verified) {
+      node.quote = quote;
+      node.reply_index = replyIndex;
     }
-    note(node, overturned ? "overturned by user" : "answered by user", decision);
+    if (changed) {
+      node.rev += 1;
+      delete node.reconfirmed;
+      delete node.support;
+    }
+    if (verified) node.reconfirmed = true;
+    delete node.reconfirm;
+    const event = verified ? "reconfirmed" : supplement ? "supplemented" : overturned ? "overturned by user" : "answered by user";
+    node.history.push({ at: now(), event, detail: decision, quote, reply_index: replyIndex });
     recorded.push({ label: node.label, id: node.id, decision, ...(overturned ? { overturned: previous } : {}) });
-    if (overturned && changed) {
+    if ((overturned || node.rev > 1) && changed) {
       for (const other of Object.values(tree.nodes)) {
         if (other.depends_on.includes(node.id) && other.status !== "dropped") revisit.add(other.id);
       }
@@ -861,7 +1034,12 @@ export async function cmdAnswer(
     conflict.quote = quote;
     conflict.reply_index = replyIndex;
   }
-  if (tree.phase === "awaiting_confirmation") tree.phase = "grilling";
+  // A resolution refers to the old pair of revisions. Keep it for history
+  // without presenting it as a live rule or blocking a fresh comparison.
+  for (const conflict of tree.conflicts) {
+    if (conflict.key !== pairKey(tree.nodes[conflict.a]!, tree.nodes[conflict.b]!)) conflict.status = "superseded";
+  }
+  invalidateConfirmation(tree);
 
   let jev: JevNote = { ok: true };
   let report: ConflictReport = { created: [], possible: [] };
@@ -899,6 +1077,9 @@ export async function cmdClose(tree: Tree, getJudge: JudgeSource): Promise<Out> 
     );
   }
 
+  // Keep the same warnings and provider status when resuming a displayed list,
+  // even if the provider or its thresholds changed while the user was away.
+  if (tree.phase === "awaiting_confirmation" && tree.final_check) return finalList(tree, tree.final_check);
   let jev: JevNote = { ok: true };
   let unsupported: TreeNode[] = [];
   let report: ConflictReport = { created: [], possible: [] };
@@ -928,11 +1109,13 @@ export async function cmdClose(tree: Tree, getJudge: JudgeSource): Promise<Out> 
         node.reconfirm = true;
         note(node, "end vetoed by decision model", `support ${node.support?.p}`);
       }
+      tree.review_id = randomUUID();
       return {
         closed: false,
         vetoed_by: "unsupported",
         end_vetoes: tree.end_vetoes,
         end_vetoes_left: MAX_END_VETOES - tree.end_vetoes,
+        review: pendingReview(tree),
         reconfirm: unsupported.map((node) => ({
           label: node.label,
           id: node.id,
@@ -954,13 +1137,21 @@ export async function cmdClose(tree: Tree, getJudge: JudgeSource): Promise<Out> 
     }
   }
 
+  if (tree.phase !== "awaiting_confirmation") delete tree.confirmation_id;
   tree.phase = "awaiting_confirmation";
+  tree.final_check = { warnings, jev };
+  return finalList(tree, tree.final_check);
+}
+
+function finalList(tree: Tree, check: NonNullable<Tree["final_check"]>): Out {
+  const current = confirmation(tree);
   return {
     closed: true,
     phase: tree.phase,
-    warnings,
-    jev,
-    decisions_markdown: exportMarkdown(tree),
+    warnings: check.warnings,
+    jev: check.jev,
+    confirmation: current,
+    decisions_markdown: current.decisions_markdown,
     next_step:
       "Show the user the decision list as it is and ask whether it is the shared understanding. " +
       "Do not act on it until they confirm; then run `confirm` with their reply.",
@@ -975,6 +1166,10 @@ export function cmdConfirm(tree: Tree, payload: { reply?: unknown; quote?: unkno
   const quote = typeof payload.quote === "string" ? payload.quote : "";
   if (!quoteIsVerbatim(reply, quote)) {
     throw new GrillError('confirm needs the user\'s "reply" and a "quote" copied word for word from it.');
+  }
+  const exact = tree.confirmation_id && reply === confirmation(tree).reply;
+  if ((!exact && !approval.test(reply.trim())) || (quote !== reply && !approval.test(quote.trim()))) {
+    throw new GrillError("Expected explicit approval of the current list. Clarify changes or an incomplete confirmation.");
   }
   tree.statements.push({ at: now(), kind: "confirmation", text: reply });
   tree.phase = "confirmed";
@@ -998,8 +1193,11 @@ export function cmdStatus(tree: Tree): Out {
       open_conflicts: tree.conflicts.filter((conflict) => conflict.status === "open").length,
     },
     end_vetoes: tree.end_vetoes,
+    warnings: tree.final_check?.warnings,
     jev_calls: tree.log.filter((entry) => entry.error === undefined).length,
     jev_failures: tree.log.filter((entry) => entry.error !== undefined).length,
+    review: tree.review_id ? pendingReview(tree) : undefined,
+    confirmation: tree.phase === "awaiting_confirmation" && tree.confirmation_id ? confirmation(tree) : undefined,
     nodes: Object.values(tree.nodes).map((node) => ({
       id: node.id,
       label: node.label,
@@ -1021,14 +1219,16 @@ export function exportMarkdown(tree: Tree): string {
   decided.forEach((node, index) => {
     let source: string;
     if (node.status === "user") {
-      source = `你定 · ${node.label} · 原话"${node.quote ?? ""}"`;
+      const quotes = [...(node.supporting_quotes ?? []), node.quote].join('"、"');
+      source = `你定 · ${node.label} · 原话"${quotes}"`;
     } else {
       const triage = node.triage;
       const score =
         triage?.basis === "implied" ? `你的话已隐含 ${triage.implied}` : `低风险易改 ${triage?.low_stakes}`;
       source = `代定 · ${node.label} · ${triage?.model ?? "JEV"} ${score}`;
     }
-    lines.push(`${index + 1}. **${node.title}**：${node.decision}（${source}）`);
+    const context = node.context ? "（查证背景：" + node.context + "）" : "";
+    lines.push(`${index + 1}. **${node.title}**：${node.decision}（${source}）${context}`);
   });
   const resolved = tree.conflicts.filter((conflict) => conflict.status === "resolved");
   if (resolved.length > 0) {
@@ -1081,11 +1281,26 @@ function sessionFile(id: string): string {
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id)) {
     throw new GrillError("Expected the session id returned by init.");
   }
-  const folder = resolve(tmpdir(), `grill-by-jev-${id}`);
+  const state = process.env.XDG_STATE_HOME;
+  const base = resolve(state && isAbsolute(state) ? state : resolve(homedir(), ".local", "state"), "grill-by-jev");
+  const sessions = resolve(base, "sessions");
+  const folder = resolve(sessions, id);
   const file = resolve(folder, "tree.json");
-  if (lstatSync(folder, { throwIfNoEntry: false })?.isSymbolicLink() ||
-      lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
-    throw new GrillError("Refusing a linked temporary session.");
+  const linked = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink();
+  if ([base, sessions, folder, file].some(linked)) throw new GrillError("Refusing a linked session.");
+  // Existing v0.4 sessions can be resumed once from the old temporary location.
+  if (!existsSync(file)) {
+    const legacy = resolve(tmpdir(), "grill-by-jev-" + id);
+    const old = resolve(legacy, "tree.json");
+    if (linked(legacy) || linked(old)) throw new GrillError("Refusing a linked temporary session.");
+    if (existsSync(old)) {
+      const tree = load(old);
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      pendingReview(tree);
+      if (tree.phase === "awaiting_confirmation") confirmation(tree);
+      save(file, tree);
+      discardSession(old);
+    }
   }
   return file;
 }
@@ -1165,7 +1380,7 @@ async function main(argv: string[]): Promise<void> {
       throw new GrillError(`${file} already exists. Continue it with \`status\`, pick another --file, or pass --force.`);
     }
     const decision = selectDecision(model);
-    if (session) mkdirSync(dirname(file), { mode: 0o700 });
+    if (session) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     save(file, { ...newTree(topic, brief), decision });
     out = {
       decision,

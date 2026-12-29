@@ -69,6 +69,14 @@ node "$SKILL/scripts/setup.mjs" install --agent claude
 
 - `given` 记录已知条件，`add`、`revise`、`drop` 添加、修改、移除问题。
 - `next` 取下一轮，`answer` 记录回复，`status` 看进度，`export` 导出清单。
-- `close` 核对清单，`confirm` 确认，`cancel` 取消。确认或取消后清理临时数据。
+- `close` 核对清单，`confirm` 确认，`cancel` 取消。复核确认保留当前决定。补充已有决定用 `answer` 的 `supplements`，改口用 `overturn`。
+
+自动会话保存在 `$XDG_STATE_HOME/grill-by-jev/sessions/`，未设绝对路径时使用 `~/.local/state/grill-by-jev/sessions/`。其中包含原话和模型评分，未结束的会话会保留到确认或取消。换终端后用原编号执行 `status` 即可恢复。旧临时目录中的树仍在时可用原编号迁移。使用 `--file <路径>` 自行保存的树在确认后仍保留。
 
 全局技能的查看、更新和移除命令都加 `-g`。已启用 Matt 接入时，先取消接入再移除技能。
+
+## 开发与测试
+
+在仓库根目录运行 `npm ci --ignore-scripts`，再运行 `npm run check`。这会做类型检查、运行离线测试并生成 `coverage/coverage-summary.json` 和 `coverage/lcov.info`。测试使用隔离的用户目录、模拟服务和本机回环地址，无需真实模型密钥。
+
+GitHub Actions 对推送、拉取请求和合并队列运行相同检查。覆盖范围包括 `install.mjs` 和技能的 `scripts/` 下所有运行脚本。每个文件的行、语句、函数和分支覆盖率都要达到 98%。另在最低支持版本 Node.js 22.18.0 运行测试。将 `Full suite and 98% coverage` 和 `Node 22.18 compatibility` 设为目标分支的必需检查，即可在合并前强制执行。
