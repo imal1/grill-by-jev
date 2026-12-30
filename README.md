@@ -80,3 +80,7 @@ node "$SKILL/scripts/setup.mjs" install --agent claude
 在仓库根目录运行 `npm ci --ignore-scripts`，再运行 `npm run check`。这会做类型检查、运行离线测试并生成 `coverage/coverage-summary.json` 和 `coverage/lcov.info`。测试使用隔离的用户目录、模拟服务和本机回环地址，无需真实模型密钥。
 
 GitHub Actions 对推送、拉取请求和合并队列运行相同检查。覆盖范围包括 `install.mjs` 和技能的 `scripts/` 下所有运行脚本。每个文件的行、语句、函数和分支覆盖率都要达到 98%。另在最低支持版本 Node.js 22.18.0 运行测试。将 `Full suite and 98% coverage` 和 `Node 22.18 compatibility` 设为目标分支的必需检查，即可在合并前强制执行。
+
+## 许可证
+
+grill-by-jev 的原创内容采用 [MITNC-1.1（No Capture）](LICENSE)。来自 mattpocock/skills 的测试样例保留[上游 MIT 许可](tests/fixtures/matt/UPSTREAM.md)。
