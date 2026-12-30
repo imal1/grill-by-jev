@@ -83,4 +83,4 @@ GitHub Actions 对推送、拉取请求和合并队列运行相同检查。覆�
 
 ## 许可证
 
-grill-by-jev 的原创内容采用 [MITNC-1.1（No Capture）](LICENSE)。来自 mattpocock/skills 的测试样例保留[上游 MIT 许可](tests/fixtures/matt/UPSTREAM.md)。
+grill-by-jev 的原创内容采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE)。来自 mattpocock/skills 的测试样例保留[上游 MIT 许可](tests/fixtures/matt/UPSTREAM.md)。
